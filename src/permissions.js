@@ -1,6 +1,9 @@
-﻿'use strict';
+'use strict';
 const MODES = new Set(['ask', 'auto', 'full', 'custom', 'read']);
-function permissionMode(value) { return MODES.has(value) ? value : 'ask'; }
+function permissionMode(value, provider) {
+  if (provider === 'ollama') return value === 'auto' ? 'auto' : 'ask';
+  return MODES.has(value) ? value : 'ask';
+}
 function codexPermissions(value, root) {
   const mode = permissionMode(value);
   if (mode === 'custom') return { thread: {}, turn: {} };

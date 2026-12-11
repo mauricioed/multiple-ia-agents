@@ -1,0 +1,239 @@
+'use strict';
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const vm = require('node:vm');
+const Module = require('node:module');
+
+const token = { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) };
+const fake = {
+  window: { withProgress: (_options, run) => run(undefined, token) },
+  ProgressLocation: { Notification: 1 },
+  Uri: { file: filename => ({ fsPath: filename }) },
+  RelativePattern: class {
+    constructor(base) { this.base = base; }
+  },
+  workspace: {
+    findFiles: async pattern => ['example.js', '.env', 'secrets.js'].map(file => ({ fsPath: path.join(pattern.base.fsPath, file) }))
+  }
+};
+let payload;
+const calls = [];
+const load = Module._load;
+Module._load = function (name, ...args) {
+  if (name === 'vscode') return fake;
+  if (name === './backends') return { backend(session, executable, emit, approve) {
+    return {
+      async run(prompt) {
+        calls.push({ session, executable, prompt, approval: await approve() });
+        emit({ type: 'answer', id: 'one', text: '\x60\x60\x60speckit-plan\n' + JSON.stringify(typeof payload === 'function' ? payload(prompt) : payload) + '\n\x60\x60\x60' });
+      },
+      dispose() {}
+    };
+  } };
+  return load.call(this, name, ...args);
+};
+const { generatePlan, previewFiles, reviewHtml } = require('../src/spec-kit-plan');
+Module._load = load;
+
+test('Spec Kit plans use the chat model in a read-only turn and preserve code and an existing plan', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'spec-kit-review-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const feature = path.join(root, 'specs', '001-review');
+  await fs.mkdir(feature, { recursive: true });
+  await fs.mkdir(path.join(root, '.specify'));
+  await fs.writeFile(path.join(root, '.specify', 'feature.json'), '{"feature_directory":"specs/001-review"}');
+  await fs.writeFile(path.join(feature, 'spec.md'), '# Spec');
+  const source = path.join(root, 'example.js');
+  const original = 'before\nold code\nbetween\nother old code\nend\n';
+  await fs.writeFile(source, original);
+  payload = { plan: '# Implementation plan', files: [
+    { path: 'example.js', action: 'modify', edits: [
+      { before: 'old code\n', after: '<script>first</script>\n' },
+      { before: 'other old code\n', after: 'second\n' }
+    ] },
+    { path: 'nested/new.js', action: 'create', content: 'new\n' }
+  ] };
+  // Include a context line to verify that the preview highlights only the changed line.
+  payload.files[0].edits[0].before = 'before\nold code\n';
+  payload.files[0].edits[0].after = 'before\n<script>first</script>\n';
+  const reviews = [];
+  const manager = { configuredExecutable: provider => provider + '.exe' };
+  const emit = review => reviews.push(review);
+  const codex = { id: 'open-chat', provider: 'codex', model: 'codex-test', root, permission: 'full', backendId: 'original' };
+  await generatePlan(manager, codex, root, false, () => true, emit);
+  const plan = path.join(feature, 'plan.md');
+  assert.equal(await fs.readFile(plan, 'utf8'), payload.plan);
+  assert.equal(await fs.readFile(source, 'utf8'), original);
+  await assert.rejects(fs.stat(path.join(root, 'nested')), { code: 'ENOENT' });
+  assert.equal(calls[0].session.permission, 'read');
+  assert.equal(calls[0].session.backendId, undefined);
+  assert.equal(codex.backendId, 'original');
+  assert.equal(calls[0].approval, false);
+  assert.equal(reviews[0].files[0].newText, 'before\n<script>first</script>\nbetween\nsecond\nend\n');
+  assert.deepEqual(reviews[0].files[0].changes.map(item => item.newLine), [2, 4]);
+
+  const html = reviewHtml(reviews[0], 'test-nonce');
+  assert.match(html, /&lt;script&gt;first&lt;\/script&gt;/);
+  assert.match(html, /data-file="0" open/);
+  assert.match(html, /data-file="1">/);
+  assert.match(html, /class="removed-code"[\s\S]*class="line removed" data-line="2".*old code/);
+  assert.match(html, /class="added-code"[\s\S]*class="line added" data-line="2".*&lt;script&gt;/);
+  assert.equal((html.match(/data-line="5".*?end/g) || []).length, 2);
+  assert.doesNotMatch(html, /# Implementation plan/);
+  assert.doesNotThrow(() => new vm.Script(html.match(/<script nonce="test-nonce">([\s\S]*?)<\/script>/u)[1]));
+
+  await fs.writeFile(path.join(root, 'secrets.js'), 'private-value');
+  const proposal = { ...payload, status: 'ready', plan: '# Do not replace' };
+  payload = prompt => {
+    const context = JSON.parse(prompt.split('Project data as JSON follows:\n')[1]);
+    assert.equal(context.plan, '# Implementation plan');
+    assert.deepEqual(context.paths, ['example.js']);
+    if (!context.documents.length) {
+      return { status: 'needs_context', files: [], read: ['example.js', 'secrets.js', '../outside.js'] };
+    }
+    assert.deepEqual(context.documents, [
+      { path: 'example.js', text: original },
+      { path: 'secrets.js', unavailable: true },
+      { path: '../outside.js', unavailable: true }
+    ]);
+    assert.doesNotMatch(prompt, /private-value/);
+    return proposal;
+  };
+  await generatePlan(manager, { ...codex, provider: 'claude', model: 'claude-test' }, root, true, () => true, emit, 'specs/001-review/plan.md');
+  assert.equal(calls[1].executable, 'claude.exe');
+  assert.equal(calls[1].session.model, 'claude-test');
+  assert.match(calls[1].prompt, /existing plan/);
+  assert.equal(await fs.readFile(plan, 'utf8'), '# Implementation plan');
+
+  assert.equal(calls[2].approval, false);
+  assert.equal(reviews.length, 2);
+  payload = { ...proposal, files: [proposal.files[0]] };
+  await assert.rejects(
+    generatePlan(manager, codex, root, true, () => true, emit, 'specs/001-review/plan.md'),
+    /código original/u
+  );
+  payload = { ...proposal, files: [{ path: 'specs/001-review/plan.md', action: 'delete', content: '# Implementation plan' }] };
+  await assert.rejects(
+    generatePlan(manager, codex, root, true, () => true, emit, 'specs/001-review/plan.md'),
+    /código fuente/u
+  );
+  payload = { status: 'blocked', files: [], notes: 'Sandbox access denied' };
+  await assert.rejects(
+    generatePlan(manager, codex, root, true, () => true, emit, 'specs/001-review/plan.md'),
+    /context/i
+  );
+  assert.equal(reviews.length, 2);
+
+  await fs.writeFile(source, original.replace('other old code', 'changed elsewhere'));
+  await assert.rejects(previewFiles(root, proposal.files), /example\.js/);
+  await assert.rejects(previewFiles(root, [{ path: '../external', action: 'create', content: 'x' }]));
+});
+
+test('open review marks a changed original and disposes its watcher', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'spec-kit-stale-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const target = path.join(root, 'example.js');
+  await fs.writeFile(target, 'original\n');
+  const files = await previewFiles(root, [
+    { path: 'example.js', action: 'modify', edits: [{ before: 'original\n', after: 'proposed\n' }] }
+  ]);
+  let changed;
+  let closed;
+  let receive;
+  let watcherDisposed = false;
+  const subscription = { dispose() {} };
+  const messages = [];
+  const waiter = [];
+  const panel = {
+    onDidDispose(listener) { closed = listener; return subscription; },
+    webview: {
+      onDidReceiveMessage(listener) { receive = listener; return subscription; },
+      postMessage(message) { messages.push(message); waiter.splice(0).forEach(resolve => resolve()); }
+    }
+  };
+  Object.assign(fake, {
+    Uri: { file: filename => ({ fsPath: filename }) },
+    RelativePattern: class {},
+    workspace: {
+      createFileSystemWatcher() {
+        return {
+          onDidChange(listener) { changed = listener; return subscription; },
+          onDidCreate() { return subscription; },
+          onDidDelete() { return subscription; },
+          dispose() { watcherDisposed = true; }
+        };
+      }
+    }
+  });
+  const { showPlanReview } = require('../src/spec-kit-plan');
+  showPlanReview(root, { files, planPath: 'specs/001/plan.md' }, async () => {}, panel);
+  await receive({ action: 'ready' });
+  assert.deepEqual(messages.at(-1), { type: 'stale', index: 0, stale: false });
+  await fs.writeFile(target, 'edited locally\n');
+  const notified = new Promise(resolve => waiter.push(resolve));
+  changed({ fsPath: target });
+  await notified;
+  assert.deepEqual(messages.at(-1), { type: 'stale', index: 0, stale: true });
+  closed();
+  assert.equal(watcherDisposed, true);
+});
+
+test('apply writes reviewed bytes, creates nested files and deletes reviewed originals', async t => {
+  const { applyPreview } = require('../src/spec-kit-plan');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'spec-kit-apply-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.writeFile(path.join(root, 'modify.txt'), 'original\r\n');
+  await fs.writeFile(path.join(root, 'delete.txt'), 'remove\n');
+  const files = await previewFiles(root, [
+    { path: 'modify.txt', action: 'modify', edits: [{ before: 'original\n', after: 'proposed\n' }] },
+    { path: 'nested/deep/create.txt', action: 'create', content: 'new\r\n' },
+    { path: 'delete.txt', action: 'delete', content: 'remove\n' }
+  ]);
+  assert.match(reviewHtml({ files, planPath: 'plan.md' }, 'test-nonce'), /data-action="apply"/);
+  await applyPreview(root, files, () => true);
+  assert.equal(await fs.readFile(path.join(root, 'modify.txt'), 'utf8'), files[0].newText);
+  assert.equal(await fs.readFile(path.join(root, 'nested/deep/create.txt'), 'utf8'), files[1].newText);
+  await assert.rejects(fs.stat(path.join(root, 'delete.txt')), { code: 'ENOENT' });
+  assert.deepEqual((await fs.readdir(root)).sort(), ['modify.txt', 'nested']);
+});
+
+test('apply rejects stale or unsaved originals before creating any files', async t => {
+  const { applyPreview } = require('../src/spec-kit-plan');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'spec-kit-conflict-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const target = path.join(root, 'original.txt');
+  await fs.writeFile(target, 'original\n');
+  const files = await previewFiles(root, [
+    { path: 'nested/new.js', action: 'create', content: 'new' },
+    { path: 'original.txt', action: 'modify', edits: [{ before: 'original\n', after: 'proposed\n' }] }
+  ]);
+  fake.workspace ||= {};
+  fake.workspace.textDocuments = [{ isDirty: true, uri: { scheme: 'file', fsPath: target } }];
+  try {
+    await assert.rejects(applyPreview(root, files, () => true), /original\.txt/);
+    assert.equal(await fs.readFile(target, 'utf8'), 'original\n');
+  } finally { delete fake.workspace.textDocuments; }
+  await fs.writeFile(target, 'locally changed\n');
+  await assert.rejects(applyPreview(root, files, () => true), /original\.txt/);
+  assert.equal(await fs.readFile(target, 'utf8'), 'locally changed\n');
+  assert.deepEqual(await fs.readdir(root), ['original.txt']);
+});
+
+test('apply restores already written originals when the review becomes inactive', async t => {
+  const { applyPreview } = require('../src/spec-kit-plan');
+  const { readFileSync } = require('node:fs');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'spec-kit-rollback-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const target = path.join(root, 'original.txt');
+  await fs.writeFile(target, 'original\r\n');
+  const files = await previewFiles(root, [
+    { path: 'original.txt', action: 'modify', edits: [{ before: 'original\n', after: 'proposed\n' }] },
+    { path: 'nested/new.js', action: 'create', content: 'new' }
+  ]);
+  await assert.rejects(applyPreview(root, files, () => readFileSync(target, 'utf8') === 'original\r\n'));
+  assert.equal(await fs.readFile(target, 'utf8'), 'original\r\n');
+  assert.deepEqual(await fs.readdir(root), ['original.txt']);
+});

@@ -3,6 +3,7 @@ const { spawn } = require('node:child_process');
 const { createInterface } = require('node:readline');
 const { randomUUID } = require('node:crypto');
 const { t } = require('./i18n');
+const { claudeModelName, claudeModels } = require('./claude-models');
 const cli = require('./agent-cli');
 const claudeCli = require('./claude-cli');
 const { permissionMode } = require('./permissions');
@@ -12,13 +13,6 @@ const API_KEY = /^[\x21-\x7e]{20,512}$/u;
 // Inherited credentials or endpoints must never replace the user's key.
 const AUTH_ENV = /^(?:ANTHROPIC_|CLAUDE_CODE_USE_|CLAUDE_CODE_OAUTH|CLAUDE_CODE_API_KEY|AWS_BEARER_TOKEN_BEDROCK$)/iu;
 const PERMISSION_MODES = { auto: 'acceptEdits', full: 'bypassPermissions', read: 'plan' };
-const MODELS = [
-  { label: 'Predeterminado', value: '', isDefault: true },
-  { label: 'Fable', value: 'fable' },
-  { label: 'Opus', value: 'opus' },
-  { label: 'Sonnet', value: 'sonnet' },
-  { label: 'Haiku', value: 'haiku' }
-];
 const SUBSCRIPTION_NOTICE = 'Anthropic no permite iniciar sesión con la suscripción de Claude en extensiones de terceros. Este chat usa tu clave de API.';
 
 class ClaudeApiKey {
@@ -54,6 +48,7 @@ function claudeArguments(session, conversation) {
   // --bare only accepts ANTHROPIC_API_KEY: OAuth and the keychain are never read.
   return ['-p', '--bare', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
     '--include-partial-messages', '--permission-prompt-tool', 'stdio', '--add-dir', session.root,
+    ...(session.planReview ? ['--tools', '', '--no-session-persistence'] : []),
     ...(mode ? ['--permission-mode', mode] : []), ...(session.model ? ['--model', session.model] : []), ...conversation];
 }
 
@@ -68,7 +63,7 @@ class ClaudeApiBackend {
     this.approvals = new Map(); this.controls = new Map(); this.tools = new Map();
     this.streamed = new Set(); this.texts = new Map();
   }
-  async models() { return MODELS.map(model => ({ ...model, label: t(model.label) })); }
+  async models() { return claudeModels(this.session); }
   async connect(key) {
     const model = this.session.model || '';
     if (this.child && !this.closed && this.model === model && this.permission === this.session.permission) return;
@@ -76,6 +71,7 @@ class ClaudeApiBackend {
     const invocation = await cli.resolveCli('claude', this.options.configured, cli.directories(), true, this.options.fallback);
     const conversation = await claudeCli.conversationArguments(this.session);
     await this.saved();
+    if (this.cancelled) return;
     this.closed = false; this.model = model; this.permission = this.session.permission; this.verified = false;
     const child = this.child = this.spawnProcess(invocation.shellPath, [...invocation.shellArgs, ...claudeArguments(this.session, conversation)],
       { cwd: this.session.root, env: apiEnvironment(key), shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -97,6 +93,7 @@ class ClaudeApiBackend {
   async run(text, _history, images = []) {
     this.cancelled = false; this.lastError = undefined;
     const key = await this.options.apiKey();
+    if (this.cancelled) return;
     if (!key) throw new Error(t('Configura tu clave de API de Anthropic para usar este chat.'));
     await this.connect(key);
     if (this.cancelled) return;
@@ -118,7 +115,9 @@ class ClaudeApiBackend {
         this.lastError = t('Claude no está usando tu clave de API. Se ha detenido el chat.');
         this.finish?.(new Error(this.lastError)); this.disconnect(); return;
       }
-      this.verified = true; return;
+      this.verified = true;
+      if (!this.session.resolvedClaudeModel) this.reportModel(message.model);
+      return;
     }
     if (message.type === 'control_request') { this.controlRequest(message).catch(error => this.finish?.(error)); return; }
     if (message.type === 'control_cancel_request') { this.approvals.get(message.request_id)?.abort(); return; }
@@ -128,6 +127,9 @@ class ClaudeApiBackend {
       return;
     }
     if (message.parent_tool_use_id) return; // Subagent output stays inside its tool activity.
+    if (this.verified && !message.error && (message.type === 'assistant' || message.type === 'stream_event' && message.event?.type === 'message_start')) {
+      this.reportModel((message.message || message.event?.message)?.model);
+    }
     if (message.type === 'stream_event') return this.streamEvent(message.event || {});
     if (message.type === 'assistant') return this.assistant(message);
     if (message.type === 'user') return this.toolResults(message.message?.content);
@@ -137,6 +139,9 @@ class ClaudeApiBackend {
         this.finish?.(new Error(this.lastError || detail || t('Claude no pudo completar la respuesta.')));
       } else this.finish?.();
     }
+  }
+  reportModel(model) {
+    if (claudeModelName(model)) this.emit({ type: 'claudeModel', model });
   }
   streamEvent(event) {
     if (event.type === 'message_start') { this.streamId = event.message?.id; this.blocks = 0; return; }
@@ -239,4 +244,4 @@ class ClaudeApiBackend {
   dispose() { this.cancelled = true; this.disconnect(); }
 }
 
-module.exports = { SECRET_KEY, MODELS, SUBSCRIPTION_NOTICE, ClaudeApiKey, ClaudeApiBackend, apiEnvironment, claudeArguments, describeTool };
+module.exports = { SECRET_KEY, SUBSCRIPTION_NOTICE, ClaudeApiKey, ClaudeApiBackend, apiEnvironment, claudeArguments, describeTool };

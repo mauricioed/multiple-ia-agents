@@ -3,6 +3,38 @@ const { t, language } = require('./i18n');
 const vscode = require('vscode');
 const path = require('node:path');
 const core = require('./core');
+const fs = require('node:fs/promises');
+
+const MAX_CONTENT_BYTES = 1024 * 1024;
+const MAX_SEARCH_ENTRIES = 4000;
+const MAX_SEARCH_RESULTS = 100;
+
+async function containsText(root, segments, query) {
+  const target = await core.resolveEntry(root, segments);
+  const metadata = await fs.lstat(target);
+  if (!metadata.isFile() || metadata.size > MAX_CONTENT_BYTES) return false;
+  const handle = await fs.open(target, 'r');
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size > MAX_CONTENT_BYTES) return false;
+    const buffer = Buffer.alloc(stat.size);
+    let offset = 0;
+    while (offset < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
+      if (!bytesRead) break;
+      offset += bytesRead;
+    }
+    const bytes = buffer.subarray(0, offset);
+    if (bytes.includes(0)) return false;
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(bytes).toLowerCase().includes(query);
+    } catch {
+      return false;
+    }
+  } finally {
+    await handle.close();
+  }
+}
 
 class ChatFileTree {
   constructor(manager, { includeSessions = false, includeFiles = true } = {}) {
@@ -86,6 +118,51 @@ class ChatFileTree {
       const segments = [...parent.segments, entry.name];
       return { ...entry, sessionId: session.id, rootPath, segments, uri: vscode.Uri.file(path.join(rootPath, ...segments)) };
     });
+  }
+  async search(session, rootPath, value, cancelled) {
+    const query = value.trim().toLowerCase();
+    const pathQuery = query.replaceAll('\\', '/');
+    const results = [];
+    let partial = false;
+    const current = () => session && !cancelled() && session === this.activeSession() && session.root === rootPath;
+    if (!query || !current()) return { results, partial };
+    const folders = [[]];
+    let visited = 0;
+    for (let index = 0; index < folders.length; index++) {
+      if (!current()) return { results: [], partial: false };
+      const folder = folders[index];
+      let entries;
+      try {
+        entries = await core.listDirectory(rootPath, folder);
+      } catch (error) {
+        if (!folder.length || !['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(error.code)) throw error;
+        partial = true;
+        continue;
+      }
+      for (const entry of entries) {
+        if (!current()) return { results: [], partial: false };
+        if (++visited > MAX_SEARCH_ENTRIES) return { results, partial: true };
+        const segments = [...folder, entry.name];
+        if (entry.directory) {
+          if (entry.name.toLowerCase() !== '.git') folders.push(segments);
+          continue;
+        }
+        const pathMatch = segments.join('/').toLowerCase().includes(pathQuery);
+        if (!pathMatch) {
+          try {
+            if (!await containsText(rootPath, segments, query)) continue;
+          } catch (error) {
+            if (!['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'EISDIR'].includes(error.code)) throw error;
+            partial = true;
+            continue;
+          }
+        }
+        if (!current()) return { results: [], partial: false };
+        if (results.length === MAX_SEARCH_RESULTS) return { results, partial: true };
+        results.push({ ...entry, segments, sessionId: session.id, rootPath, pathMatch });
+      }
+    }
+    return current() ? { results, partial } : { results: [], partial: false };
   }
   clearActivation() { this.lastActivation = undefined; }
   async activate(entry, now = Date.now()) {

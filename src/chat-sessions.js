@@ -1,4 +1,5 @@
 'use strict';
+const { claudeModelName, claudeModels } = require('./claude-models');
 const { t, language } = require('./i18n');
 const vscode = require('vscode');
 const fs = require('node:fs/promises');
@@ -13,7 +14,7 @@ const { backend } = require('./backends');
 const { ClaudeApiBackend, ClaudeApiKey } = require('./claude-api');
 const { openOfficialClaude: openNativeClaude, unavailable: officialClaudeFolderUnavailable, watchOfficialClaudeRestores } = require('./official-claude-cwd');
 const claudeCli = require('./claude-cli');
-const { MODES, permissionMode } = require('./permissions');
+const { permissionMode } = require('./permissions');
 const MAX_CONTEXT = 128 * 1024;
 const MAX_IMAGE = 5 * 1024 * 1024;
 const MAX_IMAGES_TOTAL = 10 * 1024 * 1024;
@@ -44,7 +45,7 @@ class ChatSessions extends TerminalSessions {
         session.officialColumn = original.officialColumn;
         session.officialIndex = original.officialIndex;
       }
-      session.permission = permissionMode(original?.permission);
+      session.permission = permissionMode(original?.permission, session.provider);
     }
     this.panelReady = new WeakMap(); this.panelBindings = new WeakMap(); this.vaultFolders = new WeakMap();
     this.panels = new Map(); this.backends = new Map(); this.histories = new Map(); this.running = new Map(); this.messageQueues = new Map(); this.approvals = new Map(); this.writes = Promise.resolve();
@@ -381,7 +382,7 @@ class ChatSessions extends TerminalSessions {
     }
     const base = `${selected.label} · ${path.basename(root) || root}`;
     let name = base; for (let index = 2; this.sessions.some(s => !s.closed && s.name === name); index++) name = `${base} (${index})`;
-    const permission = permissionMode(this.context.globalState.get(`chatPermission.${selected.provider}`));
+    const permission = permissionMode(this.context.globalState.get(`chatPermission.${selected.provider}`), selected.provider);
     const session = { id: randomUUID(), name, provider: selected.provider, root, permission,
       ...(provider === 'claude' ? { access: 'apiKey' } : {}), ...(model ? { model } : {}) };
     this.sessions.push(session); this.activeId = session.id;
@@ -409,6 +410,16 @@ class ChatSessions extends TerminalSessions {
     });
     this.writes = operation; return operation;
   }
+  createClaudeApiBackend(session, emit, approve, saved) {
+    if (session.access !== 'apiKey') throw new Error(t(session.planReview
+      ? 'Abre un chat de Codex o Claude con clave de API para generar el análisis del plan.'
+      : 'Este chat de Claude se abre en Claude Code.'));
+    return new ClaudeApiBackend(session, {
+      configured: this.configuredExecutable('claude'),
+      fallback: claudeCli.officialBinary(vscode),
+      apiKey: () => this.claudeKey.ensure()
+    }, emit, approve, saved);
+  }
   getBackend(session) {
     if (session.provider === 'claude' && session.access !== 'apiKey') throw new Error(t('Este chat de Claude se abre en Claude Code.'));
     let agent = this.backends.get(session.id);
@@ -416,8 +427,7 @@ class ChatSessions extends TerminalSessions {
       const emit = event => this.onAgentEvent(session, event);
       const approve = (prompt, signal) => this.approve(session, prompt, signal);
       agent = session.provider === 'claude'
-        ? new ClaudeApiBackend(session, { configured: this.configuredExecutable('claude'), fallback: claudeCli.officialBinary(vscode),
-          apiKey: () => this.claudeKey.ensure() }, emit, approve, () => this.persist())
+        ? this.createClaudeApiBackend(session, emit, approve, () => this.persist())
         : backend(session, this.configuredExecutable(session.provider), emit, approve, () => this.persist());
       this.backends.set(session.id, agent);
     }
@@ -530,7 +540,28 @@ class ChatSessions extends TerminalSessions {
     const reply = (result, error) => panel.webview.postMessage({ type: 'reply', requestId: message.requestId, result, error });
     try {
       if (message.action === 'ready') { this.pushChat(session); return; }
-      if (message.action === 'send') { await this.submitMessage(session, message); reply(true); return; }
+      if (message.action === 'send') {
+        if (session.provider === 'claude' && session.access === 'apiKey' && typeof message.text === 'string' && message.text.trim() === '/clear') {
+          if (this.running.has(session.id) || this.messageQueues.has(session.id)) {
+            throw new Error(t('Espera a que terminen las respuestas en cola antes de usar /clear.'));
+          }
+          if (message.attachments?.length || message.pastedImages?.length) {
+            throw new Error(t('Retira los adjuntos antes de usar /clear.'));
+          }
+          const next = {
+            id: randomUUID(), name: session.name, provider: session.provider, access: session.access,
+            root: session.root, model: session.model, permission: session.permission
+          };
+          this.sessions.push(next);
+          this.panels.delete(session.id);
+          this.activeId = next.id;
+          reply(true);
+          this.attachChatPanel(next, panel);
+          await this.closeSession(session.id);
+          return;
+        }
+        await this.submitMessage(session, message); reply(true); return;
+      }
       if (message.action === 'closedChatHistory') { reply(await this.closedChatItems(session.root)); return; }
       if (message.action === 'reopenChat') {
         if (!this.closedChats(session.root).some(chat => chat.id === message.id)) {
@@ -594,27 +625,30 @@ class ChatSessions extends TerminalSessions {
         if (this.running.has(session.id)) throw new Error(t('Espera a que termine la respuesta para cambiar de modelo.'));
         const models = await this.getBackend(session).models();
         if (!models.some(model => model.value === message.value)) throw new Error(t('Modelo no disponible.'));
-        session.model = message.value; await this.persist(); reply(true); return;
+        if ((session.model || '') !== message.value) {
+          session.model = message.value;
+          if (session.provider === 'claude') delete session.resolvedClaudeModel;
+        }
+        await this.persist(); reply(true); return;
       }
       if (message.action === 'permission') {
         const run = this.running.get(session.id);
         if (run && ![...this.approvals.values()].some(prompt => prompt.sessionId === session.id && !prompt.question)) {
           throw new Error(t('Detén la respuesta antes de cambiar de permisos.'));
         }
-        if (!MODES.has(message.value)) throw new Error(t('Modo de permisos no valido.'));
-        if (session.provider === 'ollama') throw new Error(t('Ollama no utiliza herramientas de ejecucion en esta extension.'));
+        if (permissionMode(message.value, session.provider) !== message.value) throw new Error(t('Modo de permisos no valido.'));
         if (session.permission !== message.value) {
           session.permission = message.value;
-          if (run) {
+          if (run && session.provider !== 'ollama') {
             run.resumeWithPermissions = true;
             run.interrupted = this.stopSession(session, true).then(() => true, error => {
               run.interruptionError = error;
               return false;
             });
-          } else this.resetPermissionConnection(session.id);
+          } else if (!run) this.resetPermissionConnection(session.id);
         }
         await this.context.globalState.update(`chatPermission.${session.provider}`, message.value);
-        await this.persist(); reply(true); return;
+        await this.persist(); this.pushChat(session); reply(true); return;
       }
       if (message.action === 'agent') {
         if (!['codex', 'claude', 'ollama'].includes(message.value)) throw new Error(t('Agente no válido.'));
@@ -864,6 +898,13 @@ class ChatSessions extends TerminalSessions {
     const run = this.running.get(session.id); if (!run || run.controller.signal.aborted) return;
     const messages = this.histories.get(session.id); if (!messages) return;
     if (event.type === 'status') { this.pushChat(session, event.text); return; }
+    if (event.type === 'claudeModel') {
+      if (session.provider === 'claude' && session.resolvedClaudeModel !== event.model && claudeModelName(event.model)) {
+        session.resolvedClaudeModel = event.model;
+        this.pushChat(session);
+      }
+      return;
+    }
     let entry = run.ids.get(event.id);
     if (!entry) {
       entry = { id: randomUUID(), role: event.type === 'activity' ? 'activity' : 'assistant', text: '', created: Date.now() };
@@ -976,7 +1017,8 @@ class ChatSessions extends TerminalSessions {
   }
   pushChat(session, notice) {
     const messages = (this.histories.get(session.id) || []).map(({ contextText, images, ...entry }) => ({ ...entry, ...(entry.role === 'assistant' ? { html: md.render(entry.text) } : {}) }));
-    this.panels.get(session.id)?.webview.postMessage({ type: 'chat', session, messages: messages.filter(entry => entry.role !== 'context'), running: this.running.has(session.id), queued: this.messageQueues.get(session.id)?.length || 0, notice,
+    this.panels.get(session.id)?.webview.postMessage({ type: 'chat', session,
+      ...(session.provider === 'claude' ? { modelOptions: claudeModels(session) } : {}), messages: messages.filter(entry => entry.role !== 'context'), running: this.running.has(session.id), queued: this.messageQueues.get(session.id)?.length || 0, notice,
       approvals: [...this.approvals.values()].filter(p => p.sessionId === session.id).map(({ resolve, ...prompt }) => prompt),
       sessions: this.sessions.filter(s => !s.closed).map(s => ({ id: s.id, name: s.name, provider: s.provider, root: s.root })) });
   }

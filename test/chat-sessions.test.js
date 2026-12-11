@@ -896,3 +896,95 @@ test('Claude API chats never open a Claude Code terminal and removing the key st
   assert.equal(removed, true); assert.equal(disposed, 1); assert.equal(f.manager.backends.has(second.id), false);
   assert.equal(notices.length, 1);
 });
+
+test('Claude /clear keeps the panel and archives the old context without calling Claude', async t => {
+  const f = await fixture(t);
+  fakeChatPanels(t, f.manager);
+  const session = f.manager.session('second');
+  Object.assign(session, { provider: 'claude', access: 'apiKey', backendId: 'old-thread', model: 'sonnet', permission: 'read' });
+  const panel = await f.manager.showTerminal(session);
+  const history = await f.manager.history(session);
+  history.push({ role: 'user', text: 'Previous task', created: 1 });
+  await f.manager.saveHistory(session);
+  f.manager.getBackend = () => assert.fail('/clear must not call Claude');
+  const sendClear = options => f.manager.handleChat(session, panel, { action: 'send', text: ' /clear ', ...options });
+  const reply = () => panel.sent.filter(message => message.type === 'reply').at(-1);
+
+  f.manager.messageQueues.set(session.id, []);
+  await sendClear();
+  assert.ok(reply().error);
+  f.manager.messageQueues.delete(session.id);
+  await sendClear({ attachments: [['notes.md']] });
+  assert.ok(reply().error);
+  assert.equal(f.manager.panels.get(session.id), panel);
+
+  await sendClear();
+  assert.equal(reply().result, true);
+  const next = f.manager.session(f.manager.activeId);
+  assert.notEqual(next.id, session.id);
+  assert.equal(f.manager.panels.get(next.id), panel);
+  assert.equal(panel.disposed, false);
+  assert.equal(next.backendId, undefined);
+  assert.equal(next.root, session.root);
+  assert.equal(next.model, session.model);
+  assert.equal(next.permission, session.permission);
+  assert.deepEqual(await f.manager.history(next), []);
+  const restored = new ChatSessions(f.context);
+  const archived = restored.session(session.id);
+  assert.equal(archived.closed, true);
+  assert.equal(archived.backendId, 'old-thread');
+  assert.deepEqual((await restored.closedChatItems(session.root)).map(item => item.id), [session.id]);
+  assert.equal((await restored.history(archived))[0].text, 'Previous task');
+});
+
+test('Claude shows the confirmed model per chat and preserves it across restoration', async t => {
+  const f = await fixture(t);
+  const session = f.manager.session('second');
+  const { claudeModels } = require('../src/claude-models');
+  const posted = [];
+  const panel = { webview: { postMessage: message => posted.push(message) } };
+  f.manager.panels.set(session.id, panel);
+  f.manager.getBackend = () => ({ models: async () => claudeModels(session), run: async () => {
+    f.manager.onAgentEvent(session, { type: 'claudeModel', model: 'sonnet' });
+    f.manager.onAgentEvent(session, { type: 'claudeModel', model: 'claude-haiku-4-5-20251001' });
+    f.manager.onAgentEvent(session, { type: 'claudeModel', model: '<synthetic>' });
+  } });
+  await f.manager.send(session, 'Pregunta');
+  const state = posted.filter(message => message.type === 'chat').at(-1);
+  assert.equal(state.modelOptions.find(option => !option.value).label, 'Claude Haiku 4.5');
+  assert.ok(state.modelOptions.some(option => option.value === 'claude-sonnet-5-5' && option.label === 'Claude Sonnet 5.5'));
+  const restored = new ChatSessions(f.context).session(session.id);
+  assert.equal(restored.resolvedClaudeModel, 'claude-haiku-4-5-20251001');
+  assert.equal(claudeModels({ ...restored, model: 'haiku' }).find(option => option.value === 'haiku').label, 'Claude Haiku 4.5');
+  await f.manager.handleChat(session, panel, { action: 'model', requestId: 1, value: 'claude-opus-5-5' });
+  assert.equal(session.model, 'claude-opus-5-5');
+  assert.equal(session.resolvedClaudeModel, undefined);
+  assert.equal(claudeModels(session).find(option => option.value === session.model).label, 'Claude Opus 5.5');
+});
+
+test('Ollama can enable automatic approval while keeping the pending request active', async t => {
+  const { manager, session, context } = await fixture(t);
+  session.provider = 'ollama';
+  const run = { controller: new AbortController() };
+  manager.running.set(session.id, run);
+  t.after(() => run.controller.abort());
+  const pending = manager.approve(session, { title: 'Read', detail: 'External file' });
+  const updates = [];
+  const panel = { webview: { postMessage: value => updates.push(value) } };
+  manager.panels.set(session.id, panel);
+
+  await manager.handleChat(session, panel, { action: 'permission', value: 'auto', requestId: 1 });
+  assert.equal(updates.find(value => value.type === 'reply').error, undefined);
+  const state = updates.find(value => value.type === 'chat');
+  assert.equal(state.session.permission, 'auto');
+  assert.equal(state.approvals.length, 1);
+  assert.equal(run.controller.signal.aborted, false);
+  assert.equal(new ChatSessions(context).session(session.id).permission, 'auto');
+
+  await manager.handleChat(session, panel, { action: 'permission', value: 'full', requestId: 2 });
+  assert.ok(updates.find(value => value.type === 'reply' && value.requestId === 2).error);
+  assert.equal(session.permission, 'auto');
+
+  await manager.handleChat(session, panel, { action: 'approval', id: state.approvals[0].id, accept: true, requestId: 3 });
+  assert.equal(await pending, true);
+});

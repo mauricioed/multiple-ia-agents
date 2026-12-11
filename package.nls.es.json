@@ -1,5 +1,5 @@
 {
-    "extension.description": "Gestiona chats de Codex, Claude y Ollama por carpeta, abre pestañas nativas de Claude Code y clona o sincroniza repositorios privados con GitHub Markdown Vault.",
+    "extension.description": "Abre chats personalizados de Codex, Claude y Ollama en carpetas de trabajo independientes, usa las pestañas nativas de Claude Code y gestiona repositorios privados de Markdown con GitHub Markdown Vault.",
     "ui.1": "Nuevo chat",
     "ui.2": "Mostrar AI Agents (sin medidores)",
     "ui.3": "Actualizar archivos del chat",

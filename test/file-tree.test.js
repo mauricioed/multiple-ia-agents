@@ -1,4 +1,4 @@
-﻿'use strict';
+'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const Module = require('node:module');
@@ -166,4 +166,27 @@ test('Word documents open in the default desktop application after validating th
   assert.equal(external.length,4);
   fake.env.openExternal=async()=>false;
   await assert.rejects(tree.open({sessionId:session.id,rootPath:root,segments:['report.docx']}),/Microsoft Word o LibreOffice/);
+});
+
+test('file search selects name and UTF-8 content matches within the active chat', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'chat-search-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.mkdir(path.join(root, 'Notes'));
+  await fs.mkdir(path.join(root, '.git'));
+  await fs.writeFile(path.join(root, 'Notes', 'Guide.md'), 'An uncommon PHRASE');
+  await fs.writeFile(path.join(root, '.git', 'hidden.txt'), 'uncommon phrase');
+  await fs.writeFile(path.join(root, 'binary.bin'), Buffer.from('uncommon phrase\0'));
+  await fs.writeFile(path.join(root, 'large.txt'), Buffer.concat([Buffer.from('uncommon phrase'), Buffer.alloc(1024 * 1024, 65)]));
+  const session = { id: 'chat', root };
+  const manager = { sessions: [session], activeId: session.id };
+  const tree = new ChatFileTree(manager);
+  t.after(() => tree.dispose());
+  const content = await tree.search(session, root, 'uncommon phrase', () => false);
+  assert.deepEqual(content.results.map(entry => [entry.segments, entry.pathMatch]), [[['Notes', 'Guide.md'], false]]);
+  const name = await tree.search(session, root, 'notes\\gui', () => false);
+  assert.deepEqual(name.results.map(entry => [entry.segments, entry.pathMatch]), [[['Notes', 'Guide.md'], true]]);
+  assert.deepEqual((await tree.search(session, root, 'binary.bin', () => false)).results.map(entry => entry.name), ['binary.bin']);
+  assert.deepEqual((await tree.search(session, root, 'phrase', () => true)).results, []);
+  manager.activeId = 'other';
+  assert.deepEqual((await tree.search(session, root, 'phrase', () => false)).results, []);
 });

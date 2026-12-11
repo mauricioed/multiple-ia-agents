@@ -108,7 +108,7 @@ test('a turn streams text, reports tools and finishes on the result', async t =>
   const input = await nextInput(child, 'user');
   assert.deepEqual(input.message.content, [{ type: 'text', text: 'Hola' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } }]);
   child.send({ type: 'system', subtype: 'init', apiKeySource: 'ANTHROPIC_API_KEY' });
-  child.send({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'message_start', message: { id: 'm1' } } });
+  child.send({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'message_start', message: { id: 'm1', model: 'claude-sonnet-5-5' } } });
   child.send({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'content_block_start', index: 0, content_block: { type: 'text' } } });
   child.send({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Ho' } } });
   child.send({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'la' } } });
@@ -118,6 +118,7 @@ test('a turn streams text, reports tools and finishes on the result', async t =>
   child.send({ type: 'result', subtype: 'success', is_error: false, result: 'Hola' });
   await running;
   assert.deepEqual(f.events, [
+    { type: 'claudeModel', model: 'claude-sonnet-5-5' },
     { type: 'delta', id: 'm1', text: 'Ho' }, { type: 'delta', id: 'm1', text: 'la' },
     { type: 'activity', id: 'tool-1', text: 'Bash: ls', status: 'inProgress' },
     { type: 'activity', id: 'tool-1', text: 'Bash: ls', status: 'completed' }

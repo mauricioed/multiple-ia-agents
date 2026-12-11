@@ -44,6 +44,9 @@ class CodexBackend {
       this.session.model = selected.value;
     }
     const permissions = codexPermissions(this.session.permission, this.session.root);
+    if (this.session.planReview) {
+      permissions.thread.approvalPolicy = permissions.turn.approvalPolicy = 'never';
+    }
     if (!this.loaded) {
       const params = { cwd: this.session.root, ...permissions.thread, ...(this.session.model ? { model: this.session.model } : {}) };
       const result = await this.rpc.request(this.session.backendId ? 'thread/resume' : 'thread/start', { ...params, ...(this.session.backendId ? { threadId: this.session.backendId } : {}) });
@@ -117,10 +120,20 @@ class CodexBackend {
   dispose() { this.disposed = true; this.cancelled = true; for (const signal of this.approvalSignals.values()) signal.abort(); this.approvalSignals.clear(); this.rpc?.dispose(); }
 }
 
+function couldStartTextFileToolCall(content) {
+  const start = content.trimStart();
+  if (start.startsWith('{')) return true;
+  // Keep an incomplete Markdown fence buffered across streamed chunks.
+  const partialFence = /^(?:`{0,2}|`{3}(?:j(?:s(?:o(?:n)?)?)?)?[ \t]*\r?)$/iu;
+  const jsonFence = /^`{3}(?:json)?[ \t]*\r?\n\s*(?:\{|$)/iu;
+  return partialFence.test(start) || jsonFence.test(start);
+}
+
 function parseTextFileToolCall(content) {
   let call;
   try {
-    call = JSON.parse(content);
+    const fenced = /^`{3}(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*`{3}$/iu.exec(content.trim());
+    call = JSON.parse(fenced ? fenced[1] : content);
   } catch {
     return null;
   }
@@ -157,6 +170,7 @@ class OllamaBackend {
         }
       }
     }
+    const externalDecisions = new Map();
     let remainingCalls = 8;
     let withTools = true;
     let round = 0;
@@ -180,9 +194,15 @@ class OllamaBackend {
       for (const [index, call] of reply.tool_calls.entries()) {
         const name = call.function.name;
         const label = name === 'read_chat_file' ? t('Leer archivo') : t('Listar carpeta');
-        const authorize = this.approve && ((target, requestSignal) => this.approve({
-          title: t('{0} fuera de la carpeta del chat', label), detail: target
-        }, requestSignal));
+        const authorize = this.approve && (async (target, requestSignal) => {
+          const key = name + ':' + target;
+          if (this.session.permission === 'auto' && externalDecisions.has(key)) return externalDecisions.get(key);
+          const accepted = await this.approve({
+            title: t('{0} fuera de la carpeta del chat', label), detail: target
+          }, requestSignal);
+          if (this.session.permission === 'auto' && !requestSignal.aborted) externalDecisions.set(key, accepted);
+          return accepted;
+        });
         const output = await runFileTool(this.session.root, call, signal, authorize);
         signal.throwIfAborted();
         if (tools.some(definition => definition.function.name === name)) {
@@ -208,7 +228,7 @@ class OllamaBackend {
       if (message?.content) {
         reply.content += message.content;
         if (!bufferingCall) emitText(message.content);
-        else if (/^\s*[^\s{]/u.test(reply.content)) {
+        else if (!couldStartTextFileToolCall(reply.content)) {
           bufferingCall = false;
           emitText(reply.content);
         }

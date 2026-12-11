@@ -2,7 +2,7 @@
 const t = ChatI18n.translator(document.documentElement.lang);
 const api = acquireVsCodeApi();
 const root = document.getElementById('app');
-let state; let sequence = 0; let loadedModels = false; let loadingModels = false;
+let state; let sequence = 0; let loadedModels = false; let loadingModels = false; let modelOptionsKey;
 const pending = new Map();
 const sessionId = decodeURIComponent(root.dataset.sessionId);
 const saved = api.getState() || {};
@@ -412,7 +412,7 @@ ollamaPicker.addEventListener('keydown', event => {
 document.addEventListener('pointerdown', event => { if (!ollamaPicker.contains(event.target)) setOllamaMenu(false, false); });
 window.addEventListener('blur', () => setOllamaMenu(false, false));
 async function loadModels() {
-  if (loadedModels || loadingModels) return;
+  if (state?.modelOptions || loadedModels || loadingModels) return;
   loadingModels = true; notice.textContent = t('Consultando modelos…');
   try {
     const values = await rpc('models');
@@ -531,18 +531,33 @@ function render() {
   const legacyPermission = permission.querySelector('option[value="read"]');
   if (session.permission === 'read' && !legacyPermission) permission.append(option(session.provider === 'claude' ? t('\uD83D\uDCCB Modo de planificaci\u00f3n') : t('\uD83D\uDC41\uFE0F Solo lectura'), 'read'));
   else if (session.permission !== 'read') legacyPermission?.remove();
-  permission.title = session.provider === 'ollama' ? t('Ollama no utiliza herramientas de ejecuci\u00f3n en esta extensi\u00f3n.') : ({
+  const isOllama = session.provider === 'ollama';
+  for (const item of permission.options) {
+    item.disabled = item.hidden = isOllama && item.value !== 'ask' && item.value !== 'auto';
+  }
+  permission.title = isOllama && session.permission === 'auto'
+    ? t('Ollama reutiliza tu decisión para la misma ruta y operación durante esta respuesta.')
+    : ({
     ask: t('Solicita aprobaci\u00f3n cuando una acci\u00f3n lo requiere.'),
     auto: session.provider === 'claude' ? t('Acepta las ediciones de archivos y pide aprobación para el resto de acciones.') : t('El revisor nativo aprueba o rechaza las acciones y consulta cuando es necesario.'),
     full: t('Permite acceder fuera de la carpeta y a Internet sin pedir aprobaci\u00f3n, sujeto a las pol\u00edticas del proveedor.'),
     custom: t('Utiliza los permisos de la configuraci\u00f3n nativa del agente.')
   }[session.permission || 'ask'] || t('Permisos para las acciones del agente'));
   permission.value = session.permission || 'ask';
-  permission.disabled = session.provider === 'ollama' || (state.running && !state.approvals.some(prompt => !prompt.question));
-  if (state.running && !permission.disabled) permission.title = t('Cambiar el modo interrumpe la solicitud pendiente y continúa con los permisos nuevos.');
+  permission.disabled = state.running && !state.approvals.some(prompt => !prompt.question);
+  if (!isOllama && state.running && !permission.disabled) permission.title = t('Cambiar el modo interrumpe la solicitud pendiente y continúa con los permisos nuevos.');
   model.disabled = state.running;
-  if (![...model.options].some(o => o.value === (session.model || ''))) model.append(option(session.model || t('Predeterminado'), session.model || ''));
+  if (state.modelOptions) {
+    const key = JSON.stringify(state.modelOptions);
+    if (key !== modelOptionsKey) {
+      model.replaceChildren(...state.modelOptions.map(({ label, value }) => option(label, value)));
+      modelOptionsKey = key;
+    }
+  } else if (![...model.options].some(o => o.value === (session.model || ''))) {
+    model.append(option(session.model || t('Predeterminado'), session.model || ''));
+  }
   model.value = session.model || '';
+  if (state.modelOptions) model.title = model.selectedOptions[0]?.textContent || t('Seleccionar modelo disponible');
   model.hidden = session.provider === 'ollama'; ollamaPicker.hidden = session.provider !== 'ollama';
   ollamaModelName.textContent = session.model || t('Modelo'); ollamaToggle.disabled = !!state.running;
   if (state.running || session.provider !== 'ollama') setOllamaMenu(false, false);
@@ -597,19 +612,20 @@ function render() {
   else if (state.running) notice.replaceChildren(chatIcon('chatGradient'), el('span', t('{0} está escribiendo…', agentName(session.provider))));
   else notice.textContent = session.provider === 'ollama' ? (session.model ? t('Los modelos con herramientas pueden leer archivos de texto de la carpeta del chat.') : t('Inicia Ollama y pulsa Descargar modelo para instalar tu primer modelo local.'))
     : session.provider === 'claude' ? t('Anthropic no permite iniciar sesión con la suscripción de Claude en extensiones de terceros. Este chat usa tu clave de API.') : '';
-  const prompts = JSON.stringify(state.approvals);
+  const automaticOllama = isOllama && session.permission === 'auto';
+  const prompts = JSON.stringify([session.permission, state.approvals]);
   if (prompts !== lastApprovals) {
     approvals.replaceChildren(); lastApprovals = prompts;
     for (const prompt of state.approvals) {
       const card = el('div', undefined, 'approval-card'); card.append(el('strong', prompt.title), el('pre', prompt.detail));
-      if (session.permission === 'auto' && !prompt.question) {
+      if (!isOllama && session.permission === 'auto' && !prompt.question) {
         card.append(el('p', t('El agente requiere confirmación manual para esta acción aunque la revisión automática esté seleccionada.')));
       }
       if (prompt.question) {
         const answer = el('input'); answer.placeholder = t('Escribe tu respuesta'); answer.setAttribute('aria-label', prompt.title); card.append(answer);
         for (const choice of prompt.options || []) card.append(button(choice.label, choice.description || choice.label, () => rpc('approval', { id: prompt.id, answer: choice.label })));
         card.append(button(t('Responder'), t('Enviar respuesta al agente'), () => rpc('approval', { id: prompt.id, answer: answer.value })));
-      } else card.append(button(t('Rechazar'), t('Rechazar esta acción'), () => rpc('approval', { id: prompt.id, accept: false })), button(t('Permitir una vez'), t('Aprobar solamente esta acción'), () => rpc('approval', { id: prompt.id, accept: true }), 'primary'));
+      } else card.append(button(t('Rechazar'), t('Rechazar esta acción'), () => rpc('approval', { id: prompt.id, accept: false })), button(automaticOllama ? t('Permitir en esta respuesta') : t('Permitir una vez'), automaticOllama ? permission.title : t('Aprobar solamente esta acción'), () => rpc('approval', { id: prompt.id, accept: true }), 'primary'));
       approvals.append(card);
     }
   }

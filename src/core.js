@@ -1,4 +1,5 @@
 'use strict';
+const { claudeModelName } = require('./claude-models');
 const { t, language } = require('./i18n');
 const fs = require('node:fs/promises');
 const path = require('node:path');
@@ -43,7 +44,7 @@ function restoreSessions(value) {
     if (!s || typeof s.id !== 'string' || seen.has(s.id) || typeof s.name !== 'string' || typeof s.root !== 'string' || !path.isAbsolute(s.root) || !['vscode', 'codex', 'claude', 'ollama', 'terminal'].includes(s.provider)) return false;
     seen.add(s.id);
     return true;
-  }).map(({ id, name, root, provider, nativeAgent, closed, closedAt, model, needsAgentSelection, mode, access }) => {
+  }).map(({ id, name, root, provider, nativeAgent, closed, closedAt, model, resolvedClaudeModel, needsAgentSelection, mode, access }) => {
     const agent = provider === 'vscode' ? ['codex', 'claude', 'ollama'].includes(nativeAgent) ? nativeAgent : 'terminal' : provider;
     const apiKey = agent === 'claude' && access === 'apiKey' && mode !== 'terminal';
     const official = agent === 'claude' && access === 'official' && mode !== 'terminal';
@@ -53,6 +54,7 @@ function restoreSessions(value) {
       // Older Claude entries with neither access mode were terminal sessions.
       ...(mode === 'terminal' || provider === 'terminal' || (agent === 'claude' && !apiKey && !official) ? { mode: 'terminal' } : {}),
     ...(typeof model === 'string' && model && !/[\x00\r\n]/u.test(model) && !model.startsWith('-') ? { model } : {}),
+    ...(provider === 'claude' && mode !== 'terminal' && claudeModelName(resolvedClaudeModel) ? { resolvedClaudeModel } : {}),
     ...(needsAgentSelection === true || provider === 'vscode' && !['codex', 'claude', 'ollama'].includes(nativeAgent) ? { needsAgentSelection: true } : {}) };
   });
 }

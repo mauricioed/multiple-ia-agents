@@ -18,6 +18,10 @@ async function runSpecify(root, args) {
     await execSpecify('specify', args, { cwd: root, timeout: 120000, windowsHide: true });
   } catch (error) {
     if (error.code === 'ENOENT') throw new Error(t('Instala Specify CLI y comprueba que specify esté en PATH.'));
+    if (process.platform === 'win32' && error.syscall?.startsWith('spawn') &&
+        ['UNKNOWN', 'EACCES', 'EPERM'].includes(error.code)) {
+      throw new Error(t('Windows no pudo ejecutar Specify CLI. Ejecuta specify --version en la terminal de VS Code. Si Control de aplicaciones lo bloquea, solicita al administrador que autorice specify.exe.'));
+    }
     throw new Error(t('Error al inicializar Spec Kit en {0}. {1}', root,
       error.stderr?.trim().slice(-1200) || error.stdout?.trim().slice(-1200) || error.message));
   }

@@ -52,6 +52,7 @@ const en={
   "La especificación ha cambiado. Guarda el archivo y actualiza el tablero.": "The specification has changed. Save the file and refresh the board.",
   'Error al inicializar Spec Kit en {0}. {1}': 'Could not initialize Spec Kit in {0}. {1}',
   'Instala Specify CLI y comprueba que specify esté en PATH.': 'Install Specify CLI and make sure specify is on PATH.',
+  'Windows no pudo ejecutar Specify CLI. Ejecuta specify --version en la terminal de VS Code. Si Control de aplicaciones lo bloquea, solicita al administrador que autorice specify.exe.': 'Windows could not run Specify CLI. Run specify --version in the VS Code terminal. If Application Control blocks it, ask your administrator to allow specify.exe.',
   'Ya existe una entrada .specify en {0}.': 'A .specify entry already exists in {0}.',
   'Inicializar Spec Kit': 'Initialize Spec Kit',
   "Ya existe {0} en {1}.": "{0} already exists in {1}.",

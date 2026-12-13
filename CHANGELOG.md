@@ -1,3 +1,7 @@
+## 0.1.82
+
+- Explain how to diagnose Windows launch failures when initializing or configuring Spec Kit.
+
 ## 0.1.69
 
 - Resolve equivalent Windows paths when saving to GitHub Markdown Vault and verifying the Claude Code folder picker.

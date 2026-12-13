@@ -3,12 +3,15 @@ const vscode = require('vscode');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { randomBytes } = require('node:crypto');
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
 const { backend } = require('./backends');
 const { resolveEntry, fingerprint } = require('./core');
 const { t, language } = require('./i18n');
 
 const MAX_FILE_BYTES = 256 * 1024;
 const MAX_FILES = 12;
+const execGit = promisify(execFile);
 
 function segments(value) {
   if (typeof value !== 'string' || value.length > 500) throw new Error(t('Ruta de archivo no válida.'));
@@ -276,14 +279,95 @@ async function selectFeature(root, existingPlan) {
 const REVIEW_TEXT = /\.(?:[cm]?[jt]sx?|py|java|kt|cs|go|rs|rb|php|swift|cpp|c|h|hpp|sql|css|scss|html|md|vue|svelte|sh|ps1)$/iu;
 const REVIEW_EXCLUDE = '**/{.*,node_modules,vendor,dist,build,coverage,artifacts}/**';
 
-function reviewPath(value) {
+function reviewPath(value, sourceOnly = true) {
   const parts = segments(value);
-  if (!REVIEW_TEXT.test(value) || parts.some(part =>
+  if ((sourceOnly && !REVIEW_TEXT.test(value)) || parts.some(part =>
     /^\.|^(?:node_modules|vendor|dist|build|coverage|artifacts)$/iu.test(part) ||
     /(?:^|[-_.])(?:credentials?|secrets?|tokens?|passwords?|private[-_]keys?)(?:[-_.]|$)/iu.test(part))) {
     throw new Error(t('Ruta de archivo no válida.'));
   }
   return parts;
+}
+
+async function git(root, args, maxBuffer = 2 * 1024 * 1024) {
+  const { stdout } = await execGit('git', ['--literal-pathspecs', ...args], {
+    cwd: root, encoding: 'buffer', maxBuffer, timeout: 10000, windowsHide: true
+  });
+  return stdout;
+}
+
+async function readRevision(root, revision) {
+  try {
+    return (await git(root, ['rev-parse', '--verify', '--quiet', revision])).toString().trim();
+  } catch (error) {
+    if (error.code !== 1) throw error;
+    return '';
+  }
+}
+
+function blobText(bytes) {
+  if (bytes.includes(0)) throw new Error(t('El archivo no es texto revisable o supera 256 KiB.'));
+  return new TextDecoder('utf-8', { fatal: true }).decode(bytes).replace(/\r\n/g, '\n');
+}
+
+async function workspaceChanges(root, lastCommit = false) {
+  try {
+    if ((await git(root, ['rev-parse', '--is-inside-work-tree'])).toString().trim() !== 'true') throw new Error();
+  } catch {
+    throw new Error(t('Para comparar el código guardado, abre una carpeta de trabajo de Git.'));
+  }
+  const head = await readRevision(root, 'HEAD');
+  if (lastCommit && !head) return { files: [], notes: t('El repositorio todavía no tiene commits.') };
+  const parent = lastCommit ? await readRevision(root, head + '^') : head;
+  const comparison = lastCommit
+    ? (parent ? ['diff', parent, head] : ['diff-tree', '--root', '--no-commit-id', '-r', head])
+    : ['diff', head];
+  const flags = ['--relative', '--no-renames', '--no-ext-diff', '--no-textconv'];
+  const entries = new Map();
+  if (head) {
+    const raw = await git(root, [...comparison, ...flags, '--name-status', '-z', '--', '.']);
+    const values = raw.toString().split('\0');
+    for (let index = 0; index + 1 < values.length; index += 2) {
+      entries.set(values[index + 1], values[index]);
+    }
+  }
+  if (!lastCommit) {
+    const raw = await git(root, ['ls-files', '-z', '--others', '--exclude-standard', ...(!head ? ['--cached'] : []), '--', '.']);
+    for (const relative of raw.toString().split('\0').filter(Boolean)) entries.set(relative, 'A');
+  }
+
+  const files = [];
+  let omitted = 0;
+  let bytesLeft = 2 * 1024 * 1024;
+  for (const [relative, status] of entries) {
+    try {
+      if (files.length >= 50 || bytesLeft <= 0 || !['A', 'D', 'M'].includes(status)) throw new Error();
+      const parts = reviewPath(relative, false);
+      const oldText = status === 'A' ? '' : blobText(await git(root, ['show', parent + ':./' + relative], MAX_FILE_BYTES));
+      const newText = status === 'D' ? '' : lastCommit
+        ? blobText(await git(root, ['show', head + ':./' + relative], MAX_FILE_BYTES))
+        : (await sourceFile(root, parts)).text;
+      const size = Buffer.byteLength(oldText) + Buffer.byteLength(newText);
+      if (size > bytesLeft) throw new Error();
+      let changes;
+      if (status === 'M') {
+        const patch = await git(root, [...comparison, ...flags, '--no-color', '--unified=0', '--', relative]);
+        changes = [...patch.toString().matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gmu)].map(match => {
+          const beforeCount = Number(match[2] ?? 1);
+          const afterCount = Number(match[4] ?? 1);
+          return { oldLine: Number(match[1]) + Number(!beforeCount), newLine: Number(match[3]) + Number(!afterCount),
+            beforeCount, afterCount };
+        });
+      } else {
+        changes = [{ oldLine: 1, newLine: 1, beforeCount: lines(oldText).length, afterCount: lines(newText).length }];
+      }
+      bytesLeft -= size;
+      files.push({ path: relative, parts, oldText, newText, changes, action: { A: 'create', M: 'modify', D: 'delete' }[status] });
+    } catch {
+      omitted++;
+    }
+  }
+  return { files, notes: omitted ? t('Archivos omitidos de la comparación: {0}.', omitted) : '' };
 }
 
 async function reviewPaths(root, token) {
@@ -435,6 +519,18 @@ function codePane(text, highlights, type, empty, start) {
 }
 
 function reviewHtml(review, nonce) {
+  const proposal = !review.mode || review.mode === 'proposal';
+  const frameStyle =
+    'body{margin:0;color:var(--vscode-editor-foreground);background:var(--vscode-editor-background);font:var(--vscode-font-size) var(--vscode-font-family)}' +
+    'header{padding:7px 12px;background:var(--vscode-editorWidget-background)}' +
+    'pre{margin:0;padding:8px 0;overflow:auto;tab-size:4;font:var(--vscode-editor-font-size) / 1.55 var(--vscode-editor-font-family)}' +
+    '.comparison{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));height:100vh}' +
+    'section{min-width:0;min-height:0;display:grid;grid-template-rows:auto minmax(0,1fr)}' +
+    'section+section{border-left:1px solid var(--vscode-panel-border)}' +
+    '@media(max-width:640px){.comparison{grid-template-columns:minmax(0,1fr);grid-template-rows:repeat(2,minmax(0,1fr))}section+section{border-left:0;border-top:1px solid var(--vscode-panel-border)}}' +
+    '.line{display:block;min-width:max-content;min-height:1.55em;padding-right:12px}.empty{padding:7px 12px}' +
+    '.number{display:inline-block;width:4em;text-align:right;padding-right:1em;color:var(--vscode-editorLineNumber-foreground);user-select:none}' +
+    '.removed{background:var(--vscode-diffEditor-removedTextBackground)}.added{background:var(--vscode-diffEditor-insertedTextBackground)}';
   const cells = review.files.map((file, index) => {
     const removed = new Set();
     const added = new Set();
@@ -444,101 +540,144 @@ function reviewHtml(review, nonce) {
       for (let offset = 0; offset < beforeCount; offset++) removed.add(change.oldLine + offset);
       for (let offset = 0; offset < afterCount; offset++) added.add(change.newLine + offset);
     }
-    const select = file.changes.length > 1 ? '<select aria-label="' + escape(t('Cambio')) + '">' +
+    const select = file.changes.length ? '<label>' + escape(t('Ir al cambio')) + ' <select>' +
       file.changes.map((change, changeIndex) => '<option data-old="' + change.oldLine + '" data-new="' + change.newLine +
-        '">' + escape(t('Cambio')) + ' ' + (changeIndex + 1) + '</option>').join('') + '</select>' : '';
+        '">' + escape(t('Cambio')) + ' ' + (changeIndex + 1) + '</option>').join('') + '</select></label>' : '';
     const original = codePane(file.oldText, removed, 'removed', t(file.action === 'create' ? 'Archivo nuevo' : 'Archivo vacío'),
       file.changes[0]?.oldLine || 1);
     const proposed = codePane(file.newText, added, 'added', t(file.action === 'delete' ? 'Archivo eliminado' : 'Archivo vacío'),
       file.changes[0]?.newLine || 1);
+    const previousLabel = !proposal && review.mode === 'commit' ? 'Código del commit anterior' :
+      (review.mode === 'workspace' ? 'Código en HEAD' : 'Código original');
+    const currentLabel = proposal ? 'Código generado' : (review.mode === 'commit' ? 'Código del último commit' : 'Código actual');
     return '<details class="file" data-file="' + index + '"' + (index ? '' : ' open') + '><summary>' +
       '<strong>' + escape(file.path) + '</strong> <span class="count">+' + added.size + ' / −' + removed.size + '</span>' +
       '<span class="stale" hidden> ' + escape(t('Original modificado')) + '</span></summary>' +
-      (select ? '<div class="changes">' + select + '</div>' : '') + '<div class="comparison">' +
-      '<section><header>' + escape(t('Código original')) + '</header>' + original + '</section>' +
-      '<section><header>' + escape(t('Código generado')) + '</header>' + proposed + '</section></div></details>';
+      (select ? '<div class="changes">' + select + '</div>' : '') +
+      '<iframe sandbox="allow-same-origin" title="' + escape(file.path) + '"></iframe><template>' +
+      '<style nonce="' + nonce + '">' + frameStyle + '</style><div class="comparison">' +
+      '<section><header>' + escape(t(previousLabel)) + '</header>' + original + '</section>' +
+      '<section><header>' + escape(t(currentLabel)) + '</header>' + proposed + '</section></div></template></details>';
   }).join('');
   return '<!doctype html><html lang="' + language + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' +
     '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'nonce-' + nonce +
-    '\'; script-src \'nonce-' + nonce + '\'"><style nonce="' + nonce + '">' +
+    '\'; script-src \'nonce-' + nonce + '\'; frame-src about: \'self\'"><style nonce="' + nonce + '">' +
     'body{max-width:1180px;margin:0 auto;padding:20px 24px;color:var(--vscode-editor-foreground)}' +
     'h1{font-size:1.55em;margin-bottom:8px}.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:18px}' +
     'button,select{font:inherit;color:var(--vscode-button-foreground);background:var(--vscode-button-background);border:0;padding:5px 9px;cursor:pointer}' +
+    'button[aria-pressed=true]{outline:1px solid var(--vscode-focusBorder);outline-offset:2px}' +
     'button:hover{background:var(--vscode-button-hoverBackground)}details{border:1px solid var(--vscode-panel-border);border-radius:5px;margin:10px 0}' +
-    'summary{padding:9px 12px;cursor:pointer;overflow-wrap:anywhere}header{padding:7px 12px;display:flex;align-items:center;justify-content:space-between;background:var(--vscode-editorWidget-background)}' +
-    'pre{margin:0;padding:8px 0;overflow:auto;tab-size:4;font:var(--vscode-editor-font-size) / 1.55 var(--vscode-editor-font-family)}' +
-    '.comparison{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.comparison section+section{border-left:1px solid var(--vscode-panel-border)}' +
-    '.changes,.empty{padding:7px 12px}.comparison pre{max-height:58vh;min-height:44px;background:var(--vscode-editor-background)}' +
-    '@media(max-width:640px){.comparison{grid-template-columns:minmax(0,1fr)}.comparison section+section{border-left:0;border-top:1px solid var(--vscode-panel-border)}}' +
-    '.line{display:block;min-width:max-content;padding-right:12px}' +
-    '.number{display:inline-block;width:4em;text-align:right;padding-right:1em;color:var(--vscode-editorLineNumber-foreground);user-select:none}' +
-    '.removed{background:var(--vscode-diffEditor-removedTextBackground)}.added{background:var(--vscode-diffEditor-insertedTextBackground)}.count{margin-left:10px;color:var(--vscode-descriptionForeground)}' +
+    'summary{padding:9px 12px;cursor:pointer;overflow-wrap:anywhere}iframe{display:block;width:100%;height:62vh;border:0}' +
+    '.changes{padding:7px 12px}.count{margin-left:10px;color:var(--vscode-descriptionForeground)}' +
     '.stale{color:var(--vscode-editorWarning-foreground)}.notes{white-space:pre-wrap;overflow-wrap:anywhere}[hidden]{display:none!important}</style></head><body>' +
     '<h1>' + escape(t('Análisis del plan')) + '</h1><div class="toolbar"><code>' + escape(review.planPath) + '</code>' +
-    '<button data-action="regenerate">' +
-    escape(t('Regenerar análisis')) + '</button>' +
-    (review.files.length ? '<button data-action="apply">' + escape(t('Aplicar cambios de la vista previa')) + '</button>' : '') +
-    '</div><p role="status" id="notice"></p>' +
+    (review.mode ? '<button data-action="workspace" aria-pressed="' + (review.mode === 'workspace') + '">' +
+      escape(t('Cambios locales')) + '</button><button data-action="commit" aria-pressed="' + (review.mode === 'commit') + '">' +
+      escape(t('Último commit')) + '</button>' : '') +
+    '<button data-action="regenerate">' + escape(t(proposal ? 'Regenerar análisis' : 'Generar propuesta del plan')) + '</button>' +
+    (proposal && review.files.length ? '<button data-action="apply">' + escape(t('Aplicar cambios de la vista previa')) + '</button>' : '') +
+    '</div><p role="status" id="notice">' + escape(review.notice || '') + '</p>' +
     (review.notes ? '<p class="notes">' + escape(review.notes) + '</p>' : '') +
-    (cells || '<p>' + escape(t('El plan no incluye cambios de código concretos.')) + '</p>') +
+    (cells || (review.notice ? '' : '<p>' + escape(t(proposal ? 'El plan no incluye cambios de código concretos.' :
+      'No hay cambios de código para mostrar en esta comparación.')) + '</p>')) +
     '<script nonce="' + nonce + '">' +
     'const api=acquireVsCodeApi();const files=[...document.querySelectorAll(".file")];' +
     'const jump=(preview,line)=>{const row=preview.querySelector("[data-line=\\""+line+"\\"]");if(row)preview.scrollTop+=row.getBoundingClientRect().top-preview.getBoundingClientRect().top;};' +
-    'for(const file of files){const old=file.querySelector(".removed-code"),next=file.querySelector(".added-code"),select=file.querySelector("select");' +
-    'const show=()=>requestAnimationFrame(()=>{const change=select?.selectedOptions[0];jump(old,change?.dataset.old||old.dataset.start);jump(next,change?.dataset.new||next.dataset.start);});' +
-    'if(file.open)show();file.addEventListener("toggle",()=>{if(file.open&&!file.dataset.initialized){file.dataset.initialized="true";show();}});' +
-    'select?.addEventListener("change",show);}' +
+    'const theme=frame=>{const style=getComputedStyle(document.body),target=frame.contentDocument?.documentElement.style;' +
+      'for(let i=0;i<style.length;i++){const key=style.item(i);if(key.startsWith("--vscode-"))target?.setProperty(key,style.getPropertyValue(key));}};' +
+    'for(const file of files){const frame=file.querySelector("iframe"),select=file.querySelector("select");' +
+      'const show=()=>{const doc=frame.contentDocument,old=doc?.querySelector(".removed-code"),next=doc?.querySelector(".added-code");' +
+        'if(!old||!next)return;const change=select?.selectedOptions[0];' +
+        'jump(old,change?.dataset.old||old.dataset.start);jump(next,change?.dataset.new||next.dataset.start);};' +
+      'frame.addEventListener("load",()=>{theme(frame);requestAnimationFrame(show);});' +
+      'const open=()=>{if(file.open&&!frame.hasAttribute("srcdoc"))frame.srcdoc="<!doctype html>"+file.querySelector("template").innerHTML;};' +
+      'open();file.addEventListener("toggle",open);select?.addEventListener("change",show);}' +
+    'new MutationObserver(()=>{for(const frame of document.querySelectorAll("iframe[srcdoc]"))theme(frame);})' +
+      '.observe(document.body,{attributes:true,attributeFilter:["class","style","data-vscode-theme-id"]});' +
     'for(const button of document.querySelectorAll("button"))button.onclick=()=>api.postMessage({action:button.dataset.action});' +
     'addEventListener("message",({data})=>{if(data.type==="stale")files[data.index].querySelector(".stale").hidden=!data.stale;' +
-    'if(data.type==="applyState"){document.querySelector("[data-action=apply]").disabled=data.disabled;document.querySelector("[data-action=regenerate]").disabled=data.busy;}' +
+    'if(data.type==="applyState")for(const button of document.querySelectorAll("button"))' +
+      'button.disabled=button.dataset.action==="apply"?data.disabled:data.busy;' +
     'if(data.type==="notice")document.getElementById("notice").textContent=data.text;});api.postMessage({action:"ready"});' +
     '</script></body></html>';
 }
 
-function showPlanReview(root, review, regenerate, panel, apply) {
+function showPlanReview(root, review, regenerate, panel, apply, loadWorkspace) {
   panel ||= vscode.window.createWebviewPanel('aiChatWorkspacesChat.specKitReview', t('Análisis del plan'),
     vscode.ViewColumn.Active, { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] });
   const nonce = randomBytes(18).toString('base64');
   const disposables = [];
   let active = true;
-  let regenerating = false;
-  let applying = false;
+  const planPath = review.planPath;
+  let busy = false;
   let applied = false;
   const refresh = async (file, index) => {
+    const currentReview = review;
     let stale = true;
     try {
       const current = await sourceFile(root, file.parts, file.hash === null);
       stale = (current?.hash ?? null) !== file.hash;
     } catch {}
-    if (active) void panel.webview.postMessage({ type: 'stale', index, stale });
+    if (active && currentReview === review) void panel.webview.postMessage({ type: 'stale', index, stale });
+  };
+  const render = next => {
+    if (!active) return;
+    review = { planPath, ...next };
+    panel.webview.html = reviewHtml(review, nonce);
+  };
+  const notice = text => { if (active) void panel.webview.postMessage({ type: 'notice', text }); };
+  const setBusy = value => {
+    busy = value;
+    if (active) void panel.webview.postMessage({ type: 'applyState', disabled: value || applied, busy: value });
+  };
+  const openWorkspace = async mode => {
+    render({ mode, files: [], notice: t('Leyendo los cambios de Git…') });
+    try {
+      render({ mode, ...await loadWorkspace(mode === 'commit') });
+    } catch (error) {
+      render({ mode, files: [], notice: error.message });
+    }
   };
   disposables.push(panel.webview.onDidReceiveMessage(async message => {
-    if (message?.action === 'ready') return Promise.all(review.files.map(refresh));
+    const action = message?.action;
+    const proposal = !review.mode || review.mode === 'proposal';
+    if (action === 'ready') {
+      setBusy(busy);
+      if (proposal) await Promise.all(review.files.map(refresh));
+      return;
+    }
+    if (busy) return;
     try {
-      if (message?.action === 'apply' && apply && review.files.length && !applying && !applied && !regenerating) {
-        applying = true;
-        void panel.webview.postMessage({ type: 'applyState', disabled: true, busy: true });
-        try {
-          await apply();
-          applied = true;
-          void panel.webview.postMessage({ type: 'notice', text: t('Se aplicaron los cambios de la vista previa.') });
-        } finally {
-          applying = false;
-          if (active) void panel.webview.postMessage({ type: 'applyState', disabled: applied, busy: false });
-        }
-      }
-      if (message?.action === 'regenerate' && !regenerating && !applying) {
-        regenerating = true;
-        try { await regenerate(); } finally { regenerating = false; }
+      if (action === 'apply' && apply && proposal && review.files.length && !applied) {
+        setBusy(true);
+        await apply(review.files);
+        applied = true;
+        const appliedNotice = t('Se aplicaron los cambios de la vista previa.');
+        if (loadWorkspace) render({ ...review, mode: 'applied', notice: appliedNotice });
+        else notice(appliedNotice);
+      } else if (action === 'regenerate') {
+        setBusy(true);
+        notice(t('Generando análisis del plan'));
+        const result = await regenerate();
+        if (result) {
+          applied = false;
+          render({ ...result, mode: loadWorkspace ? 'proposal' : undefined });
+        } else notice('');
+      } else if (loadWorkspace && (action === 'workspace' || action === 'commit')) {
+        setBusy(true);
+        await openWorkspace(action);
       }
     } catch (error) {
-      if (active) void panel.webview.postMessage({ type: 'notice', text: error.message });
+      notice(error.message);
+    } finally {
+      if (busy) setBusy(false);
     }
   }));
   const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(root), '**/*'));
   disposables.push(watcher);
   for (const subscribe of ['onDidChange', 'onDidCreate', 'onDidDelete']) {
     disposables.push(watcher[subscribe](uri => {
+      if (review.mode && review.mode !== 'proposal') return;
       const index = review.files.findIndex(file => !path.relative(path.join(root, ...file.parts), uri.fsPath));
       if (index >= 0) void refresh(review.files[index], index);
     }));
@@ -547,8 +686,11 @@ function showPlanReview(root, review, regenerate, panel, apply) {
     active = false;
     for (const item of disposables) item.dispose();
   }));
-  panel.webview.html = reviewHtml(review, nonce);
+  if (loadWorkspace) {
+    busy = true;
+    void openWorkspace('workspace').finally(() => setBusy(false));
+  } else render(review);
   return panel;
 }
 
-module.exports = { generatePlan, showPlanReview, responseData, previewFiles, reviewHtml, applyPreview };
+module.exports = { generatePlan, showPlanReview, responseData, previewFiles, reviewHtml, applyPreview, workspaceChanges };

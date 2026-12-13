@@ -1,6 +1,20 @@
 'use strict';
 (function(root){
 const en={
+  "Abrir análisis del plan": "Open plan analysis",
+  "Archivos omitidos de la comparación: {0}.": "Files omitted from the comparison: {0}.",
+  "Cambios locales": "Working tree changes",
+  "Código actual": "Current code",
+  "Código del commit anterior": "Code in the previous commit",
+  "Código del último commit": "Code in the latest commit",
+  "Código en HEAD": "Code at HEAD",
+  "El repositorio todavía no tiene commits.": "The repository has no commits yet.",
+  "Generar propuesta del plan": "Generate plan proposal",
+  "Ir al cambio": "Go to change",
+  "Leyendo los cambios de Git…": "Reading Git changes…",
+  "No hay cambios de código para mostrar en esta comparación.": "There are no code changes to show in this comparison.",
+  "Para comparar el código guardado, abre una carpeta de trabajo de Git.": "Open a Git working tree to compare saved code.",
+  "Último commit": "Latest commit",
   "Abre un chat de Codex o Claude para revisar el plan.": "Open a Codex or Claude chat to review the plan.",
   "Aplicar cambios de la vista previa": "Apply preview changes",
   "Archivo eliminado": "File deleted",

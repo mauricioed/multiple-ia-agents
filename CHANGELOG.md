@@ -1,3 +1,7 @@
+## 0.1.83
+
+- Open Spec Kit plan analysis immediately and compare saved source and plan proposals in a navigable viewer.
+
 ## 0.1.82
 
 - Explain how to diagnose Windows launch failures when initializing or configuring Spec Kit.

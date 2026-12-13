@@ -4,7 +4,7 @@ const path = require('node:path');
 const fs = require('node:fs/promises');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
-const { generatePlan, showPlanReview, applyPreview } = require('./spec-kit-plan');
+const { generatePlan, showPlanReview, applyPreview, workspaceChanges } = require('./spec-kit-plan');
 const { showSpecKitBoard } = require('./spec-kit-board');
 const core = require('./core');
 const { missingVaultPath } = require('./github-vault');
@@ -178,17 +178,19 @@ class Sidebar {
     }
     const root = await fs.realpath(session.root);
     const planPath = entry.segments.join('/');
-    const run = async previousPanel => {
+    await core.resolveEntry(root, entry.segments);
+    if (!isCurrent()) return;
+    const regenerate = async () => {
       if (!isCurrent()) throw new Error(t('Vuelve al chat de origen para regenerar el análisis del plan.'));
-      await this.runSpecKitJob(root, () => generatePlan(this.manager, session, root, true, isCurrent, review => {
-        const panel = showPlanReview(root, review, () => run(panel), undefined, async () => {
-          await this.runSpecKitJob(root, () => applyPreview(root, review.files, isCurrent));
-          this.refreshFiles();
-        });
-        previousPanel?.dispose();
-      }, planPath));
+      let proposal;
+      await this.runSpecKitJob(root, () => generatePlan(this.manager, session, root, true, isCurrent,
+        result => { proposal = result; }, planPath));
+      return proposal;
     };
-    await run();
+    showPlanReview(root, { planPath }, regenerate, undefined, async files => {
+      await this.runSpecKitJob(root, () => applyPreview(root, files, isCurrent));
+      this.refreshFiles();
+    }, lastCommit => workspaceChanges(root, lastCommit));
   }
 
   async initializeSpecKit(sessionId, rootPath, command, integration) {

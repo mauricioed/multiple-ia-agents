@@ -411,7 +411,7 @@ function renderFile(entry, restoreFolder = [], open) {
   if (!entry.vault && entry.name === 'plan.md') {
     const row = sidebarElement('div', undefined, 'plan-file');
     treePaths.set(row, treePaths.get(button));
-    const preview = treeButton('planPreview', sidebarT('Generar análisis del plan'), async () => {
+    const preview = treeButton('planPreview', sidebarT('Abrir análisis del plan'), async () => {
       preview.disabled = true;
       try { await sidebarRequest('previewPlan', { entry }); }
       finally { preview.disabled = false; }

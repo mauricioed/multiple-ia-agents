@@ -6,6 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 const Module = require('node:module');
+const { execFileSync } = require('node:child_process');
 
 const token = { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) };
 const fake = {
@@ -35,7 +36,7 @@ Module._load = function (name, ...args) {
   } };
   return load.call(this, name, ...args);
 };
-const { generatePlan, previewFiles, reviewHtml } = require('../src/spec-kit-plan');
+const { generatePlan, previewFiles, reviewHtml, workspaceChanges } = require('../src/spec-kit-plan');
 Module._load = load;
 
 test('Spec Kit plans use the chat model in a read-only turn and preserve code and an existing plan', async t => {
@@ -82,6 +83,7 @@ test('Spec Kit plans use the chat model in a read-only turn and preserve code an
   assert.match(html, /class="removed-code"[\s\S]*class="line removed" data-line="2".*old code/);
   assert.match(html, /class="added-code"[\s\S]*class="line added" data-line="2".*&lt;script&gt;/);
   assert.equal((html.match(/data-line="5".*?end/g) || []).length, 2);
+  assert.match(html, /<iframe sandbox="allow-same-origin" title="example.js">/);
   assert.doesNotMatch(html, /# Implementation plan/);
   assert.doesNotThrow(() => new vm.Script(html.match(/<script nonce="test-nonce">([\s\S]*?)<\/script>/u)[1]));
 
@@ -130,6 +132,70 @@ test('Spec Kit plans use the chat model in a read-only turn and preserve code an
   await fs.writeFile(source, original.replace('other old code', 'changed elsewhere'));
   await assert.rejects(previewFiles(root, proposal.files), /example\.js/);
   await assert.rejects(previewFiles(root, [{ path: '../external', action: 'create', content: 'x' }]));
+});
+
+test('workspace review compares complete saved files using the chat folder and the requested Git revision', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'spec-kit-git-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, { cwd: root, windowsHide: true });
+  git('init', '-q');
+  const project = path.join(root, 'project');
+  await fs.mkdir(project);
+  await fs.writeFile(path.join(project, 'Example.java'), 'class Example {\n  int x = 1;\n}\n');
+  await fs.writeFile(path.join(project, 'remove.py'), 'print("old")\n');
+  await fs.writeFile(path.join(root, 'outside.txt'), 'outside\n');
+  git('add', '.');
+  assert.equal((await workspaceChanges(project)).files.length, 2);
+  git('-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-qm', 'Initial');
+  assert.equal((await workspaceChanges(project, true)).files.length, 2);
+
+  const changed = 'class Example {\n  int x = 2;\n}\n';
+  await fs.writeFile(path.join(project, 'Example.java'), changed);
+  await fs.writeFile(path.join(project, 'new.ts'), 'export const value = 2;\n');
+  await fs.unlink(path.join(project, 'remove.py'));
+  await fs.writeFile(path.join(root, 'outside.txt'), 'changed outside\n');
+  git('add', '--', 'project/Example.java');
+
+  const local = await workspaceChanges(project);
+  assert.deepEqual(local.files.map(file => [file.path, file.action]), [
+    ['Example.java', 'modify'], ['remove.py', 'delete'], ['new.ts', 'create']
+  ]);
+  assert.equal(local.files[0].newText, changed);
+  assert.deepEqual(local.files[0].changes, [{ oldLine: 2, newLine: 2, beforeCount: 1, afterCount: 1 }]);
+  assert.match(reviewHtml({ ...local, planPath: 'plan.md', mode: 'workspace' }, 'test-nonce'), /Código actual/);
+  git('add', '--', 'project');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-qm', 'Implementation');
+  assert.equal((await workspaceChanges(project)).files.length, 0);
+  const committed = await workspaceChanges(project, true);
+  assert.deepEqual(committed.files.map(file => file.path).sort(), ['Example.java', 'new.ts', 'remove.py']);
+  assert.equal(committed.files[0].newText, changed);
+});
+
+test('plan review opens immediately and reports a failed generation inside the open panel', async () => {
+  const pending = Promise.withResolvers();
+  let receive;
+  const notifications = [];
+  const subscription = { dispose() {} };
+  const panel = {
+    onDidDispose: () => subscription,
+    webview: {
+      onDidReceiveMessage(listener) { receive = listener; return subscription; },
+      postMessage(message) { notifications.push(message); }
+    }
+  };
+  fake.workspace.createFileSystemWatcher = () => ({
+    onDidChange: () => subscription, onDidCreate: () => subscription,
+    onDidDelete: () => subscription, dispose() {}
+  });
+  const { showPlanReview } = require('../src/spec-kit-plan');
+  showPlanReview('.', { planPath: 'plan.md' }, async () => { throw new Error('Provider failed'); }, panel, undefined, () => pending.promise);
+  assert.match(panel.webview.html, /Leyendo los cambios de Git/);
+  pending.resolve({ files: [] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(panel.webview.html, /No hay cambios de código/);
+  await receive({ action: 'regenerate' });
+  assert.ok(notifications.some(message => message.type === 'notice' && message.text === 'Provider failed'));
+  assert.match(panel.webview.html, /Cambios locales/);
 });
 
 test('open review marks a changed original and disposes its watcher', async t => {

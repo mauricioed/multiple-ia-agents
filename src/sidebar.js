@@ -35,15 +35,22 @@ async function existingEntry(target) {
   }
 }
 
+const { SourceControl } = require('./source-control');
+
 class Sidebar {
   constructor(manager, extensionUri) { this.manager = manager; this.extensionUri = extensionUri; }
   resolveWebviewView(view) {
+    // VS Code merges the single view into its container and hides the description.
+    view.title = 'v' + require('../package.json').version;
+    this.git?.dispose();
+    this.git = new SourceControl(vscode, this.manager, () => view.webview.postMessage({ type: 'gitChanged' }));
+    view.onDidDispose?.(() => { if (this.view === view) this.git.dispose(); });
     this.view = view; this.icons = new FileIcons();
     const nonce = randomBytes(18).toString('base64');
     const asset = name => view.webview.asWebviewUri(vscode.Uri.joinPath(this.extensionUri, 'media', name));
     view.webview.options = { enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(this.extensionUri, 'media'), ...this.icons.roots()] };
     view.webview.onDidReceiveMessage(message => { void this.handle(message); });
-    view.webview.html = `<!doctype html><html lang="${language}"><head><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${view.webview.cspSource}; style-src ${view.webview.cspSource}; script-src 'nonce-${nonce}'"><link rel="stylesheet" href="${asset('sidebar.css')}"></head><body><details class="section" open><summary>${t('Chats')}</summary><nav id="chats" aria-label="${t('Chats')}"></nav></details><details class="section" open><summary id="files-title">${t('Archivos del chat')}</summary><nav id="files" aria-label="${t('Archivos del chat activo')}"></nav></details><details id="vault-section" class="section" open hidden><summary><span class="files-title-text">GitHub Markdown Vault</span><button type="button" id="vault-sync" class="vault-sync" aria-label="${t('Sincronizar')}"></button></summary><nav id="vault-files" aria-label="GitHub Markdown Vault"></nav></details><p id="sidebar-notice" role="status"></p><script nonce="${nonce}" src="${asset('i18n.js')}"></script><script nonce="${nonce}" src="${asset('icons.js')}"></script><script nonce="${nonce}" src="${asset('sidebar.js')}"></script></body></html>`;
+    view.webview.html = `<!doctype html><html lang="${language}"><head><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${view.webview.cspSource}; style-src ${view.webview.cspSource}; script-src 'nonce-${nonce}'"><link rel="stylesheet" href="${asset('sidebar.css')}"></head><body><details class="section" open><summary>${t('Chats')}</summary><nav id="chats" aria-label="${t('Chats')}"></nav></details><details class="section" open><summary id="files-title">${t('Archivos del chat')}</summary><nav id="files" aria-label="${t('Archivos del chat activo')}"></nav></details><details class="section" id="source-control" open><summary><span class="files-title-text">${t('Control de código fuente')}</span><span class="tree-controls"></span></summary><div id="git-note" role="status"></div><div id="git-body"></div></details><details id="vault-section" class="section" open hidden><summary><span class="files-title-text">GitHub Markdown Vault</span><button type="button" id="vault-sync" class="vault-sync" aria-label="${t('Sincronizar')}"></button></summary><nav id="vault-files" aria-label="GitHub Markdown Vault"></nav></details><p id="sidebar-notice" role="status"></p><script nonce="${nonce}" src="${asset('i18n.js')}"></script><script nonce="${nonce}" src="${asset('icons.js')}"></script><script nonce="${nonce}" src="${asset('sidebar.js')}"></script><script nonce="${nonce}" src="${asset('source-control.js')}"></script></body></html>`;
     view.onDidChangeVisibility(() => { if (view.visible) this.publish(); });
   }
   publish() {
@@ -180,17 +187,25 @@ class Sidebar {
     const planPath = entry.segments.join('/');
     await core.resolveEntry(root, entry.segments);
     if (!isCurrent()) return;
-    const regenerate = async () => {
+    const regenerate = async sourceRoot => {
       if (!isCurrent()) throw new Error(t('Vuelve al chat de origen para regenerar el análisis del plan.'));
       let proposal;
       await this.runSpecKitJob(root, () => generatePlan(this.manager, session, root, true, isCurrent,
-        result => { proposal = result; }, planPath));
+        result => { proposal = result; }, planPath, sourceRoot));
       return proposal;
     };
-    showPlanReview(root, { planPath }, regenerate, undefined, async files => {
-      await this.runSpecKitJob(root, () => applyPreview(root, files, isCurrent));
+    showPlanReview(root, { planPath }, regenerate, undefined, async (files, sourceRoot) => {
+      await this.runSpecKitJob(sourceRoot, () => applyPreview(sourceRoot, files, isCurrent));
       this.refreshFiles();
-    }, lastCommit => workspaceChanges(root, lastCommit));
+    }, (lastCommit, sourceRoot) => workspaceChanges(sourceRoot, lastCommit), async currentRoot => {
+      if (!isCurrent()) return;
+      const picked = await vscode.window.showOpenDialog({
+        defaultUri: vscode.Uri.file(currentRoot), canSelectFiles: false, canSelectFolders: true,
+        canSelectMany: false, openLabel: t('Elegir carpeta de código')
+      });
+      if (!isCurrent() || picked?.[0]?.scheme !== 'file') return;
+      return fs.realpath(picked[0].fsPath);
+    });
   }
 
   async initializeSpecKit(sessionId, rootPath, command, integration) {
@@ -301,7 +316,8 @@ class Sidebar {
     try {
       if (message?.type === 'ready') { this.publish(); return; }
       let result;
-      if (message?.action === 'select') await this.manager.selectSession(message.sessionId);
+      if (message?.action === 'git') result = await this.git.handle(message);
+      else if (message?.action === 'select') await this.manager.selectSession(message.sessionId);
       else if (message?.action === 'close') await this.manager.closeSession(message.sessionId);
       else if (message?.action === 'refreshFiles') this.refreshFiles();
       else if (message?.action === 'initializeSpecKit') result = await this.initializeSpecKit(message.sessionId, message.rootPath, message.command, message.integration);
@@ -342,6 +358,6 @@ class Sidebar {
       this.view?.webview.postMessage({ type: 'sidebarReply', requestId: message?.requestId, error: missingEntry ? undefined : error.message });
     }
   }
-  dispose() {}
+  dispose() { this.git?.dispose(); }
 }
 module.exports = { Sidebar };

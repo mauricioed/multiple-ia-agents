@@ -2,7 +2,7 @@
     "name": "multiple-ia-agents",
     "displayName": "Multiple AI Agent Chats",
     "description": "%extension.description%",
-    "version": "0.1.83",
+    "version": "0.1.95",
     "publisher": "Mauricio",
     "icon": "media/icon.png",
     "engines": {
@@ -339,7 +339,7 @@
     ],
     "overrides": {
         "@vscode/vsce": {
-            "minimatch": "11.0.1"
+            "minimatch": "11.0.13"
         }
     }
 }

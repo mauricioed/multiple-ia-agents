@@ -499,4 +499,4 @@ window.addEventListener('message', event => {
   if (message?.type === 'sidebarReply') { const call = sidebarCalls.get(message.requestId); if (!call) return; sidebarCalls.delete(message.requestId); message.error ? call.reject(new Error(message.error)) : call.resolve(message.result); }
 });
 
-api.postMessage({type: 'ready'});
+if (!document.getElementById('source-control')) api.postMessage({type: 'ready'});

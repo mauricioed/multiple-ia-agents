@@ -83,6 +83,7 @@ test('Spec Kit plans use the chat model in a read-only turn and preserve code an
   assert.match(html, /class="removed-code"[\s\S]*class="line removed" data-line="2".*old code/);
   assert.match(html, /class="added-code"[\s\S]*class="line added" data-line="2".*&lt;script&gt;/);
   assert.equal((html.match(/data-line="5".*?end/g) || []).length, 2);
+  assert.ok(html.includes('grid-template-columns:minmax(0,1fr);grid-template-rows:repeat(2,minmax(0,1fr))'));
   assert.match(html, /<iframe sandbox="allow-same-origin" title="example.js">/);
   assert.doesNotMatch(html, /# Implementation plan/);
   assert.doesNotThrow(() => new vm.Script(html.match(/<script nonce="test-nonce">([\s\S]*?)<\/script>/u)[1]));
@@ -92,7 +93,7 @@ test('Spec Kit plans use the chat model in a read-only turn and preserve code an
   payload = prompt => {
     const context = JSON.parse(prompt.split('Project data as JSON follows:\n')[1]);
     assert.equal(context.plan, '# Implementation plan');
-    assert.deepEqual(context.paths, ['example.js']);
+    assert.deepEqual(context.paths, ['example.js', 'specs/001-review/plan.md', 'specs/001-review/spec.md']);
     if (!context.documents.length) {
       return { status: 'needs_context', files: [], read: ['example.js', 'secrets.js', '../outside.js'] };
     }
@@ -125,13 +126,45 @@ test('Spec Kit plans use the chat model in a read-only turn and preserve code an
   payload = { status: 'blocked', files: [], notes: 'Sandbox access denied' };
   await assert.rejects(
     generatePlan(manager, codex, root, true, () => true, emit, 'specs/001-review/plan.md'),
-    /context/i
+    /context.*Sandbox access denied/i
   );
   assert.equal(reviews.length, 2);
 
   await fs.writeFile(source, original.replace('other old code', 'changed elsewhere'));
   await assert.rejects(previewFiles(root, proposal.files), /example\.js/);
   await assert.rejects(previewFiles(root, [{ path: '../external', action: 'create', content: 'x' }]));
+});
+
+test('plan analysis reads the chat folder and can collect more than two batches without Git', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'spec-kit-context-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.mkdir(path.join(root, 'feature'));
+  await fs.writeFile(path.join(root, 'feature', 'plan.md'), 'Update app.js.');
+  await fs.writeFile(path.join(root, 'app.js'), 'const oldValue = 1;\n');
+  await fs.writeFile(path.join(root, 'application.properties'), 'a=' + 'x'.repeat(40 * 1024));
+  await fs.writeFile(path.join(root, 'project.xml'), '<project />');
+  await fs.writeFile(path.join(root, 'other.js'), 'const other = 1;\n');
+  const required = ['application.properties', 'project.xml', 'other.js'];
+  let rounds = 0;
+  let review;
+  payload = prompt => {
+    rounds++;
+    assert.match(prompt, /Do not write files, create worktrees, switch branches/);
+    const context = JSON.parse(prompt.split('Project data as JSON follows:\n')[1]);
+    assert.ok(required.every(relative => context.paths.includes(relative)));
+    assert.equal(context.documents[0].text, 'const oldValue = 1;\n');
+    const next = required.find(relative => !context.documents.some(file => file.path === relative && file.text));
+    if (next) return { status: 'needs_context', files: [], read: [next] };
+    return { status: 'ready', files: [{ path: 'app.js', action: 'modify', edits: [
+      { before: 'const oldValue = 1;\n', after: 'const oldValue = 2;\n' }
+    ] }] };
+  };
+  await generatePlan({ configuredExecutable: () => 'codex' }, { provider: 'codex', root }, root, true,
+    () => true, value => { review = value; }, 'feature/plan.md');
+  assert.equal(rounds, 4);
+  assert.equal(review.files[0].newText, 'const oldValue = 2;\n');
+  assert.equal(await fs.readFile(path.join(root, 'app.js'), 'utf8'), 'const oldValue = 1;\n');
+  assert.deepEqual((await fs.readdir(root)).sort(), ['app.js', 'application.properties', 'feature', 'other.js', 'project.xml']);
 });
 
 test('workspace review compares complete saved files using the chat folder and the requested Git revision', async t => {
@@ -198,6 +231,79 @@ test('plan review opens immediately and reports a failed generation inside the o
   assert.match(panel.webview.html, /Cambios locales/);
 });
 
+test('a revised proposal applies only on request to the selected code folder', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'spec-kit-split-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const docs = path.join(root, 'docs');
+  const code = path.join(root, 'code');
+  await fs.mkdir(docs);
+  await fs.mkdir(path.join(code, 'src'), { recursive: true });
+  await fs.writeFile(path.join(docs, 'plan.md'), 'Update src/log4j.properties in the code repository.');
+  await fs.writeFile(path.join(code, 'src', 'log4j.properties'), 'level=DEBUG\n');
+  let receive;
+  const subscription = { dispose() {} };
+  const panel = {
+    onDidDispose: () => subscription,
+    webview: {
+      onDidReceiveMessage(listener) { receive = listener; return subscription; },
+      postMessage() {}
+    }
+  };
+  fake.workspace.createFileSystemWatcher = () => ({
+    onDidChange: () => subscription, onDidCreate: () => subscription,
+    onDidDelete: () => subscription, dispose() {}
+  });
+  const { showPlanReview } = require('../src/spec-kit-plan');
+  payload = prompt => {
+    const context = JSON.parse(prompt.split('Project data as JSON follows:\n')[1]);
+    assert.equal(context.separateSourceFolder, true);
+    assert.deepEqual(context.paths, ['src/log4j.properties']);
+    assert.equal(context.documents[0].text, 'level=DEBUG\n');
+    return { status: 'ready', files: [{ path: 'src/log4j.properties', action: 'modify', edits: [
+      { before: 'level=DEBUG\n', after: 'level=WARN\n' }
+    ] }] };
+  };
+  const roots = [];
+  const regenerate = async sourceRoot => {
+    let result;
+    await generatePlan({ configuredExecutable: () => 'codex' }, { provider: 'codex', root: docs }, docs, true,
+      () => true, value => { result = value; }, 'plan.md', sourceRoot);
+    return result;
+  };
+  showPlanReview(docs, { planPath: 'plan.md' }, regenerate, panel,
+    async (files, selected) => {
+      assert.equal(selected, code);
+      await require('../src/spec-kit-plan').applyPreview(selected, files, () => true);
+    }, (_commit, root) => {
+      roots.push(root);
+      return { files: [] };
+    }, async () => code);
+  await new Promise(resolve => setImmediate(resolve));
+  await receive({ action: 'source' });
+  assert.deepEqual(roots, [docs, code]);
+  await receive({ action: 'regenerate' });
+  assert.match(panel.webview.html, /level=WARN/);
+  assert.match(panel.webview.html, /<button data-edit>/);
+  assert.match(panel.webview.html, /data-action="apply"/);
+  const target = path.join(code, 'src', 'log4j.properties');
+  await receive({ action: 'editProposal', index: 0, text: 'level=ERROR\n' });
+  assert.match(panel.webview.html, /class="line added" data-line="1".*level=ERROR/);
+  assert.equal(await fs.readFile(target, 'utf8'), 'level=DEBUG\n');
+  await receive({ action: 'editProposal', index: 0, text: 'level=DEBUG\n' });
+  assert.doesNotMatch(panel.webview.html, /data-action="apply"/);
+  await receive({ action: 'apply' });
+  assert.equal(await fs.readFile(target, 'utf8'), 'level=DEBUG\n');
+  await receive({ action: 'editProposal', index: 0, text: 'level=ERROR\n' });
+  await fs.writeFile(target, 'externally changed\n');
+  await receive({ action: 'apply' });
+  assert.equal(await fs.readFile(target, 'utf8'), 'externally changed\n');
+  await fs.writeFile(target, 'level=DEBUG\n');
+  await receive({ action: 'apply' });
+  assert.equal(await fs.readFile(target, 'utf8'), 'level=ERROR\n');
+  assert.equal(await fs.readFile(path.join(docs, 'plan.md'), 'utf8'), 'Update src/log4j.properties in the code repository.');
+  assert.doesNotMatch(panel.webview.html, /<button data-edit>/);
+});
+
 test('open review marks a changed original and disposes its watcher', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'spec-kit-stale-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
@@ -258,7 +364,7 @@ test('apply writes reviewed bytes, creates nested files and deletes reviewed ori
     { path: 'nested/deep/create.txt', action: 'create', content: 'new\r\n' },
     { path: 'delete.txt', action: 'delete', content: 'remove\n' }
   ]);
-  assert.match(reviewHtml({ files, planPath: 'plan.md' }, 'test-nonce'), /data-action="apply"/);
+  assert.match(reviewHtml({ files, planPath: 'plan.md', canApply: true }, 'test-nonce'), /data-action="apply"/);
   await applyPreview(root, files, () => true);
   assert.equal(await fs.readFile(path.join(root, 'modify.txt'), 'utf8'), files[0].newText);
   assert.equal(await fs.readFile(path.join(root, 'nested/deep/create.txt'), 'utf8'), files[1].newText);

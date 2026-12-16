@@ -1,3 +1,9 @@
+## 0.1.95
+
+- Choose multiple Git repositories per chat, switch projects and close them independently.
+- Review changes, stage files and commit from Source Control. Add agent commands and show the installed version.
+- Update the packaging dependency minimatch.
+
 ## 0.1.83
 
 - Open Spec Kit plan analysis immediately and compare saved source and plan proposals in a navigable viewer.

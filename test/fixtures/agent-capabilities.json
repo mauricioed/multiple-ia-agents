@@ -1,0 +1,5 @@
+{
+  "codex": ["status", "compact", "model", "permissions", "help"],
+  "ollama": ["status", "model", "permissions", "help"],
+  "claude": ["status", "model", "permissions", "help"]
+}

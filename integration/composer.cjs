@@ -13,11 +13,11 @@ async function testComposer(browser, project, language, provider) {
     const css = (await Promise.all(['chat.css', 'controls.css'].map(file => fs.readFile(path.join(media, file), 'utf8')))).join('\n');
     await page.setContent(`<!doctype html><html lang="${language}"><head><style>
       :root { --vscode-font-family: sans-serif; --vscode-font-size: 13px; --vscode-panel-border:#ccc; --vscode-editorWidget-background:white; }
-      ${css}</style></head><body><div id="app"></div></body></html>`);
+      ${css}</style></head><body><div id="app" data-session-id="test"></div></body></html>`);
     await page.evaluate(() => {
       window.sent = [];
       window.acquireVsCodeApi = () => ({
-        getState: () => ({ draft: 'Saved draft' }),
+        getState: () => ({ sessionId: 'test', draft: 'Saved draft' }),
         setState(state) { window.savedDraft = state; },
         postMessage(message) {
           window.sent.push(message);
@@ -37,8 +37,12 @@ async function testComposer(browser, project, language, provider) {
     const spanish = language === 'es';
     const editor = page.getByRole('textbox', { name: spanish ? 'Mensaje para el agente' : 'Message for the agent' });
     assert.equal(await editor.textContent(), 'Saved draft');
+    const commands = page.locator('footer .format-toggle').filter({hasText: '/'});
+    await commands.click({timeout:3000});
+    assert.equal(await page.evaluate(() => window.sent.filter(x => x.action === 'chatCommand').length), 1);
+    assert.equal(await editor.textContent(), 'Saved draft');
     const formatting = page.getByRole('group', { name: spanish ? 'Formato del mensaje' : 'Message formatting' });
-    const toggle = page.locator('footer .format-toggle');
+    const toggle = page.locator('footer .format-toggle[aria-expanded]');
     assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
     assert.equal(await page.locator('.composer > .format-toolbar').count(), 1);
     const editorBounds = await editor.boundingBox();
@@ -50,10 +54,10 @@ async function testComposer(browser, project, language, provider) {
     await toggle.click();
     assert.equal(await formatting.isVisible(), false);
     assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
-    assert.equal(await page.evaluate(() => window.savedDraft.formatVisible), false);
+    assert.equal(await page.evaluate(() => window.savedDraft.drafts.test.formatVisible), false);
     await toggle.click();
     assert.equal(await formatting.isVisible(), true);
-    assert.equal(await page.evaluate(() => window.savedDraft.formatVisible), true);
+    assert.equal(await page.evaluate(() => window.savedDraft.drafts.test.formatVisible), true);
     await editor.focus();
     await page.keyboard.press('Control+a');
     await editor.evaluate(node => {
@@ -68,7 +72,7 @@ async function testComposer(browser, project, language, provider) {
       }
     });
     assert.equal(await editor.textContent(), 'Plain <text>\nSecond line');
-    assert.equal(await page.evaluate(() => window.savedDraft.draftHtml), 'Plain &lt;text&gt;\nSecond line');
+    assert.equal(await page.evaluate(() => window.savedDraft.drafts.test.draftHtml), 'Plain &lt;text&gt;\nSecond line');
     await page.keyboard.press('Control+a');
     await editor.evaluate(async node => {
       const data = new DataTransfer();

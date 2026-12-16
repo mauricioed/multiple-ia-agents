@@ -107,3 +107,38 @@ button:focus-visible, summary:focus-visible { outline: 1px solid var(--vscode-fo
 .plan-file > button:last-child { display: inline-flex; flex-shrink: 0; padding: 2px; border-radius: 3px; }
 .plan-file > button:last-child:hover:not(:disabled) { background: var(--vscode-toolbar-hoverBackground); }
 .plan-file > button:last-child:disabled { opacity: .45; cursor: wait; }
+
+/* Source control follows the active chat. */
+#git-body { resize:vertical; overflow:auto; min-height:44px; max-height:72vh; height:clamp(240px, 42vh, 360px); padding:2px 8px 6px; box-sizing:border-box; }
+#git-body:not(:has(.git-repo)) { height:auto; }
+#git-note:not(:empty) { padding:5px 10px; font-size:11px; color:var(--vscode-descriptionForeground); }
+#git-body .empty { margin:5px 1px; opacity:.85; }
+.git-repo,.git-row,.git-commit,.git-path,.git-primary,.git-icon,.git-group>summary { display:flex; align-items:center; gap:5px; min-width:0; }
+.git-repo { min-height:26px; }
+.git-repo>svg,.git-commit svg,.git-code,.git-icon { flex:none; }
+.git-name,.git-branch { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
+.git-branch,.git-path small,.git-commit code { color:var(--vscode-descriptionForeground); font-size:11px; }
+.git-branch { margin-left:auto; }
+.git-repo .tree-controls { margin-left:1px; }
+#git-body .git-icon { width:auto; min-width:22px; height:22px; padding:2px; justify-content:center; border-radius:4px; font-size:11px; gap:1px; }
+.git-icon svg,.git-primary svg,.git-repo>svg { width:15px; height:15px; }
+#git-body textarea { display:block; font:inherit; border:1px solid var(--vscode-input-border,transparent); background:var(--vscode-input-background); color:var(--vscode-input-foreground); box-sizing:border-box; width:100%; min-height:26px; height:29px; resize:vertical; padding:4px 6px; border-radius:3px; margin:4px 0; }
+#git-body textarea:focus { outline:1px solid var(--vscode-focusBorder); }
+.git-primary { width:100%; justify-content:center; border-radius:3px; color:var(--vscode-button-foreground); background:var(--vscode-button-background); height:24px; margin-bottom:5px; }
+.git-primary:hover:enabled { background:var(--vscode-button-hoverBackground); }
+#git-body button:disabled { opacity:.5; cursor:default; }
+.git-group>summary { cursor:pointer; font-weight:600; height:24px; }
+.git-count { margin-left:auto; border-radius:12px; padding:1px 6px; font-size:10px; font-weight:400; background:var(--vscode-badge-background); color:var(--vscode-badge-foreground); }
+.git-row,.git-commit { height:22px; }
+.git-row:hover,.git-commit:hover,.git-icon:hover:enabled { background:var(--vscode-list-hoverBackground); }
+.git-path { flex:1; text-align:left; height:100%; padding:0 3px 0 10px; }
+.git-path small { flex:1; }
+.git-code { color:var(--vscode-gitDecoration-modifiedResourceForeground); font-weight:600; font-size:11px; }
+.git-A,.git-U { color:var(--vscode-gitDecoration-addedResourceForeground); }
+.git-D { color:var(--vscode-gitDecoration-deletedResourceForeground); }
+.git-commit code { margin-left:auto; }
+
+.git-project { display:flex; align-items:center; min-height:25px; }
+.git-project .git-path { height:25px; }
+.git-project .git-path[aria-pressed=true] { background:var(--vscode-list-inactiveSelectionBackground); color:var(--vscode-list-inactiveSelectionForeground); }
+.git-project .git-path small { direction:rtl; text-align:left; }

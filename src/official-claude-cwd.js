@@ -6,26 +6,53 @@ const { AsyncLocalStorage } = require('node:async_hooks');
 const { createHash } = require('node:crypto');
 const { t } = require('./i18n');
 
-const supportedVersion = '2.1.331';
-const supportedEntryHash = '9dead0c8f6970cb4120bd002ee1eb2b10d025677941e4fc19c7162c67f3f25fa';
+const supportedBuilds = {
+  '2.1.331': {
+    main: './extension.js',
+    entryHash: '9dead0c8f6970cb4120bd002ee1eb2b10d025677941e4fc19c7162c67f3f25fa',
+    folderFrames: ['at ni (', 'at Hi (']
+  },
+  '2.1.345': {
+    main: './start.js',
+    loaderHash: 'ffb8f2838306c2e6923d34012d20c0e09813e3d213c25648fcc156753770cba8',
+    entryHash: '63c080fb8f8de1529b7d8e7b5e5f4d7367950bbcf8f6e8835cd6adeb9b54c7a9',
+    folderFrames: ['at Gr (', 'at aa (']
+  },
+  '2.1.346': {
+    main: './start.js',
+    loaderHash: 'f82da5c40a155e6f8d3408cd0eb17e4e25b53474e4e0beab422e654f5a3265c8',
+    entryHash: '176342b58f4299b5ea68cbb7a657c559cc685f26330e1849861481a7296ea295',
+    folderFrames: ['at zr (', 'at ca (']
+  }
+};
+const sha256 = source => createHash('sha256').update(source).digest('hex');
 const normalize = value => value.replace(/\\/gu, '/').toLowerCase();
 const isPanel = value => typeof value?.webview?.onDidReceiveMessage === 'function' &&
   typeof value.onDidDispose === 'function';
 
 function unavailable() {
-  return new Error(t('Esta versión de Claude Code no admite abrir otra carpeta en una pestaña nativa de esta ventana.'));
+  const error = new Error(t('Esta versión de Claude Code no admite abrir otra carpeta en una pestaña nativa de esta ventana.'));
+  error.code = 'CLAUDE_FOLDER_UNAVAILABLE';
+  return error;
 }
 
-function supportsBuild(extension) {
-  return process.platform === 'win32' && process.arch === 'x64' &&
-    extension?.packageJSON?.version === supportedVersion && extension.packageJSON.main === './extension.js';
+function matchingBuild(extension) {
+  if (process.platform !== 'win32' || process.arch !== 'x64') return undefined;
+  const manifest = extension?.packageJSON;
+  const build = Object.hasOwn(supportedBuilds, manifest?.version) && supportedBuilds[manifest.version];
+  return build && manifest.main === build.main ? build : undefined;
 }
 
-async function verifiedEntry(extension) {
-  if (!supportsBuild(extension)) return undefined;
-  const file = await fs.promises.realpath(path.join(extension.extensionPath, extension.packageJSON.main));
-  const source = await fs.promises.readFile(file);
-  return createHash('sha256').update(source).digest('hex') === supportedEntryHash ? file : undefined;
+function verifiedEntry(extension) {
+  const build = matchingBuild(extension);
+  if (!build) return undefined;
+  try {
+    if (build.loaderHash && sha256(fs.readFileSync(path.join(extension.extensionPath, build.main))) !== build.loaderHash) return undefined;
+    const file = fs.realpathSync(path.join(extension.extensionPath, 'extension.js'));
+    if (sha256(fs.readFileSync(file)) === build.entryHash) return { file, folderFrames: build.folderFrames };
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
 }
 
 function stackMatches(stack, file, names) {
@@ -36,11 +63,10 @@ function stackMatches(stack, file, names) {
 }
 
 function watchOfficialClaudeRestores(extension, defaultFolder, findSession, bind, onError) {
-  if (!supportsBuild(extension)) return undefined;
-  // VS Code revives the selected webview before asynchronous extension startup
-  // work finishes. Validate the installed build before registering this observer.
-  const file = fs.realpathSync(path.join(extension.extensionPath, extension.packageJSON.main));
-  if (createHash('sha256').update(fs.readFileSync(file)).digest('hex') !== supportedEntryHash) return undefined;
+  // Validate before VS Code revives the selected webview.
+  const entry = verifiedEntry(extension);
+  if (!entry) return undefined;
+  const { file, folderFrames } = entry;
   const primary = fs.realpathSync(defaultFolder);
   const weakSet = WeakMap.prototype.set;
   let disposed = false;
@@ -61,7 +87,7 @@ function watchOfficialClaudeRestores(extension, defaultFolder, findSession, bind
         const redirect = new Proxy(original, {
           apply(target, context, params) {
             if (typeof params[0] === 'string' && params.length === 1 && !path.relative(defaultFolder, params[0]) &&
-                stackMatches(new Error().stack, file, ['at ni (', 'at Hi (', '.setupPanel ('])) {
+                stackMatches(new Error().stack, file, [...folderFrames, '.setupPanel ('])) {
               redirected = true;
               fs.realpathSync = original;
               return folder;
@@ -86,12 +112,13 @@ function watchOfficialClaudeRestores(extension, defaultFolder, findSession, bind
 }
 
 async function openOfficialClaude(extension, { defaultFolder, folder, sessionId, observePanel }, open) {
-  const file = await verifiedEntry(extension);
-  if (!file) {
+  const entry = verifiedEntry(extension);
+  if (!entry) {
     if (defaultFolder) throw unavailable();
     await open();
     return { redirected: true };
   }
+  const { file, folderFrames } = entry;
   // Observe only the verified native constructor during this command.
   // Trust, permissions and unrelated operations use the original methods.
   const scope = new AsyncLocalStorage();
@@ -105,7 +132,7 @@ async function openOfficialClaude(extension, { defaultFolder, folder, sessionId,
     apply(fn, receiver, args) {
       if (scope.getStore() === token && typeof args[0] === 'string' && args.length === 1 &&
           !path.relative(defaultFolder, args[0]) &&
-          framesMatch(new Error().stack, ['at ni (', 'at Hi (', '.setupPanel (', '.createPanel ('])) {
+          framesMatch(new Error().stack, [...folderFrames, '.setupPanel (', '.createPanel ('])) {
         redirected = true;
         fs.realpathSync = original;
         return folder;

@@ -1,6 +1,6 @@
 # Multiple AI Agent Chats
 
-![VS Code ^1.145.0](https://img.shields.io/badge/VS%20Code-%5E1.145.0-4377bd) ![Version 0.1.81](https://img.shields.io/badge/version-0.1.81-655bd5) [![MIT License](https://img.shields.io/badge/license-MIT-56964d)](LICENSE)
+![VS Code ^1.145.0](https://img.shields.io/badge/VS%20Code-%5E1.145.0-4377bd) ![Version 0.1.95](https://img.shields.io/badge/version-0.1.95-655bd5) [![MIT License](https://img.shields.io/badge/license-MIT-56964d)](LICENSE)
 
 Manage Codex, Claude Code, and Ollama from the **AI Agents** sidebar in VS Code. Each chat or terminal can use a different local folder. Selecting a session also switches the file explorer to its folder.
 
@@ -110,3 +110,13 @@ The Marketplace publisher ID is `Mauricio`. [Publishing guide](PUBLISHING.md)
 The project uses the [MIT License](LICENSE). Original dependency licenses are in [licenses/](licenses/), listed in the [third-party notices](THIRD_PARTY_NOTICES.md), and recorded with checksums in [DEPENDENCY-LICENSES.json](DEPENDENCY-LICENSES.json).
 
 Provider services, external apps, trademarks, and models have their own terms. See the [license review](LICENSE_REVIEW.md) and [review report](REVIEW_REPORT.md) for the scope of the technical review.
+
+## Chat Commands
+
+Use the / menu or type /help, /status, /model or /permissions. Codex also offers /compact for an existing conversation. Claude reports available commands after initialization. Model and permission changes require confirmation. Workspace commands remain selectable by origin.
+
+## Source Control
+
+Expand Source Control below the active chat folder. The panel uses VS Code’s built-in Git extension in trusted workspaces. Select a changed file to review it. Use + or − to stage or unstage it, then enter a message and press Commit or Ctrl/Cmd+Enter. Only staged changes are committed. The index is shared with other Git clients.
+
+Pull, Push and Sync require an upstream and confirmation. Sync pulls before pushing. Resolve conflicts in VS Code. The last 30 commits show branch and merge lines. Drag the bottom edge to adjust the panel height. Use the Vault controls for the active Vault repository.

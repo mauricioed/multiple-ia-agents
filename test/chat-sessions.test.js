@@ -29,6 +29,41 @@ test('restores provider thread and permissions and saves history across manager 
   assert.deepEqual(history.map(m => [m.role, m.text]), [['user', 'Pregunta'], ['assistant', 'Hola mundo']]);
   assert.equal(restored.session('first').backendId, 'saved-thread');
 });
+test('chat command picker and typed invocation use workspace instructions in the normal send flow', async t => {
+  const f = await fixture(t);
+  const skills = path.join(f.root, '.agents', 'skills', 'speckit-plan');
+  const commands = path.join(f.root, '.claude', 'commands', 'docs');
+  await fs.mkdir(skills, { recursive: true });
+  await fs.mkdir(commands, { recursive: true });
+  await fs.writeFile(path.join(skills, 'SKILL.md'), '---\nname: speckit-plan\n---\nPrepare the workspace plan.');
+  await fs.writeFile(path.join(commands, 'review.md'), 'Review $ARGUMENTS using the project criteria.');
+  const originalPicker = fake.window.showQuickPick;
+  t.after(() => { fake.window.showQuickPick = originalPicker; });
+  let selection = '/speckit-plan';
+  fake.window.showQuickPick = async items => {
+    assert.deepEqual(items.filter(item => !item.agentCommand).map(item => item.label), ['/docs:review', '/speckit-plan']);
+    return items.find(item => item.label === selection);
+  };
+  const prompts = [];
+  f.manager.getBackend = () => ({ run: async prompt => prompts.push(prompt) });
+  const replies = [];
+  const panel = { webview: { postMessage: value => { if (value.type === 'reply') replies.push(value); } } };
+  f.manager.panels.set(f.session.id, panel);
+
+  await f.manager.handleChat(f.session, panel, { action: 'chatCommand', requestId: 1 });
+  await f.manager.handleChat(f.session, panel, { action: 'send', requestId: 2, text: '/docs:review docs/readme.md' });
+  await f.manager.handleChat(f.session, panel, { action: 'send', requestId: 3, text: '/tmp/readme.md' });
+  selection = undefined;
+  await f.manager.handleChat(f.session, panel, { action: 'chatCommand', requestId: 4 });
+
+  assert.deepEqual(replies.map(reply => reply.result), [true, true, true, false]);
+  assert.match(prompts[0], /Prepare the workspace plan\./);
+  assert.doesNotMatch(prompts[0], /name: speckit-plan/);
+  assert.match(prompts[1], /Review docs\/readme\.md using the project criteria\./);
+  assert.equal(prompts[2], '/tmp/readme.md');
+  assert.deepEqual((await f.manager.history(f.session)).filter(entry => entry.role === 'user').map(entry => entry.text),
+    ['/speckit-plan', '/docs:review docs/readme.md', '/tmp/readme.md']);
+});
 test('attachments stay inside the folder and failed validation preserves the transcript', async t => {
   const f = await fixture(t); await fs.writeFile(path.join(f.root, 'doc.md'), '# Contexto');
   f.manager.getBackend = () => ({ run: async prompt => assert.match(prompt, /# Contexto/) });
@@ -409,7 +444,17 @@ test('the official Claude action registers the new tab and its workspace folder'
   const other = path.join(root, 'other');
   await fs.mkdir(other);
   f.manager.pickFolder = async () => other;
-  await assert.rejects(f.manager.openOfficialClaude(), /no admite abrir otra carpeta/u);
+  const originalWarning = fake.window.showWarningMessage;
+  const originalUri = fake.Uri;
+  fake.Uri = { file: fsPath => ({ fsPath }) };
+  t.after(() => { fake.window.showWarningMessage = originalWarning; fake.Uri = originalUri; });
+  fake.window.showWarningMessage = async () => undefined;
+  assert.equal(await f.manager.openOfficialClaude(), false);
+  assert.ok(!calls.some(call => call[0] === 'vscode.openFolder'));
+  fake.window.showWarningMessage = async (_message, _options, confirm) => confirm;
+  assert.equal(await f.manager.openOfficialClaude(), false);
+  assert.deepEqual(calls.find(call => call[0] === 'vscode.openFolder')?.slice(1),
+    [fake.Uri.file(await fs.realpath(other)), { forceNewWindow: true }]);
   assert.ok(calls.every(call => !Array.isArray(call) || !call[0].startsWith('claude-vscode.')));
   assert.equal(f.manager.officialTabs.get(second.id), opened[1]);
   assert.equal(f.manager.session(second.id).root, root);
@@ -987,4 +1032,96 @@ test('Ollama can enable automatic approval while keeping the pending request act
 
   await manager.handleChat(session, panel, { action: 'approval', id: state.approvals[0].id, accept: true, requestId: 3 });
   assert.equal(await pending, true);
+});
+
+test('status is local to the originating chat and never goes to the model', async t => {
+  const f = await fixture(t);
+  const panel = { webview: { postMessage() {} } };
+  f.manager.panels.set(f.session.id, panel);
+  const calls = [];
+  f.manager.getBackend = () => ({ run: async x => calls.push(x) });
+  await f.manager.handleChat(f.session, panel, { action: 'send', text: '/status', requestId: 99 });
+  assert.deepEqual(calls, []);
+  assert.match((await f.manager.history(f.session)).at(-1).text, /codex/i);
+});
+
+test('explicit skill selection survives collision with typed status', async t => {
+  const f = await fixture(t);
+  const dir = path.join(f.root, '.agents', 'skills', 'status');
+  await fs.mkdir(dir, {recursive:true});
+  await fs.writeFile(path.join(dir, 'SKILL.md'), 'WORKSPACE STATUS');
+  const panel = { webview: { postMessage() {} } };
+  f.manager.panels.set(f.session.id, panel);
+  const old = fake.window.showQuickPick;
+  t.after(() => { fake.window.showQuickPick = old; });
+  fake.window.showQuickPick = async items => items.find(x => x.label === '/status' && x.definition);
+  const prompts = [];
+  f.manager.getBackend = () => ({ run: async x => prompts.push(x) });
+  await f.manager.handleChat(f.session, panel, { action: 'chatCommand', requestId:1 });
+  await f.manager.handleChat(f.session, panel, { action: 'send', text:'/status', requestId:2 });
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /WORKSPACE STATUS/);
+});
+test('Claude requires arguments before dispatch and cancellation sends nothing', async t => {
+  const f = await fixture(t);
+  const session = f.manager.session('second');
+  const panel = {webview:{postMessage() {}}};
+  f.manager.panels.set(session.id, panel);
+  const prompts = [];
+  const backend = {commands:[{name:'review', builtin:true, argumentHint:'<file>'}],run:async text => prompts.push(text)};
+  f.manager.backends.set(session.id, backend);
+  const old = fake.window.showInputBox;
+  t.after(() => { fake.window.showInputBox = old; });
+  fake.window.showInputBox = async () => undefined;
+  await f.manager.handleChat(session, panel, {action:'send',text:'/review'});
+  assert.equal(prompts.length, 0);
+  fake.window.showInputBox = async () => 'readme.md';
+  await f.manager.handleChat(session, panel, {action:'send',text:'/review'});
+  assert.deepEqual(prompts, ['/review readme.md']);
+});
+
+test('delayed status stays in the original session across focus changes and reload', async t => {
+  const f = await fixture(t);
+  const backend = require('./helpers/agent-session').delayedStatus();
+  const panel = {webview:{postMessage() {}}};
+  f.manager.panels.set(f.session.id, panel);
+  f.manager.getBackend = () => backend;
+  const request = f.manager.handleChat(f.session, panel, {action:'send', text:'/status', requestId:5});
+  await backend.started;
+  f.manager.activeId = 'second';
+  backend.complete('ready-for-test');
+  await request;
+  assert.equal((await f.manager.history(f.manager.session('second'))).length, 0);
+  const restored = new ChatSessions(f.context);
+  const history = await restored.history(restored.session('first'));
+  assert.equal(history.filter(x => x.text.includes('ready-for-test')).length, 1);
+});
+test('a command removed while picking never falls through to the model', async t => {
+  const f = await fixture(t);
+  const session = f.manager.session('second');
+  const panel = {webview:{postMessage() {}}};
+  f.manager.panels.set(session.id,panel);
+  const calls = [];
+  const backend = { commands:['compact'], run:async x => calls.push(x) };
+  f.manager.backends.set(session.id,backend);
+  const old = fake.window.showQuickPick;
+  t.after(() => { fake.window.showQuickPick = old; });
+  fake.window.showQuickPick = async items => {
+    backend.commands = [];
+    return items.find(x => x.label === '/compact');
+  };
+  await f.manager.handleChat(session,panel,{action:'chatCommand',requestId:6});
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.deepEqual(calls, []);
+});
+
+test('Chats header shows the installed version even before opening a chat', t => {
+  const sidebar = new Sidebar({ sessions: [] }, 'extension');
+  const previous = fake.Uri;
+  t.after(() => { fake.Uri = previous; clearInterval(sidebar.timer); });
+  fake.Uri = { joinPath: (...segments) => segments.join('/') };
+  const view = { title: 'Chats', onDidChangeVisibility() {},
+    webview: { asWebviewUri: uri => uri, onDidReceiveMessage() {} } };
+  sidebar.resolveWebviewView(view);
+  assert.equal(view.title, 'v' + require('../package.json').version);
 });

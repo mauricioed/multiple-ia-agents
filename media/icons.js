@@ -1,8 +1,12 @@
-﻿'use strict';
+'use strict';
 // Small code-native action icons; their colors come from the current VS Code theme.
 let chatGradientSequence = 0;
 function chatIcon(name) {
   const paths = {
+    gitBranch: 'M4 5v6M4 10c0-4 8 0 8-5M6 3a2 2 0 1 1-4 0 2 2 0 1 1 4 0M14 3a2 2 0 1 1-4 0 2 2 0 1 1 4 0M6 13a2 2 0 1 1-4 0 2 2 0 1 1 4 0',
+    gitPush: 'M8 11V2m-3 3 3-3 3 3M2 10v4h12v-4',
+    gitMinus: 'M2 8h12',
+    gitSync: 'M2 7a6 6 0 0 1 11-2M13 1v4H9M14 9a6 6 0 0 1-11 2M3 15v-4h4',
     bold: 'M5 13V3h4a2.5 2.5 0 0 1 0 5H5m4 0a2.5 2.5 0 0 1 0 5H5',
     italic: 'M7 3h6M3 13h6M10 3 6 13',
     underline: 'M4 3v5a4 4 0 0 0 8 0V3M3 14h10',

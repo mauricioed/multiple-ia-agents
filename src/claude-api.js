@@ -116,9 +116,14 @@ class ClaudeApiBackend {
         this.finish?.(new Error(this.lastError)); this.disconnect(); return;
       }
       this.verified = true;
+      this.skills = new Set(message.skills || []);
+      this.commands = message.slash_commands || [];
+      this.terminalCommands = new Set(message.terminal_slash_commands || []);
       if (!this.session.resolvedClaudeModel) this.reportModel(message.model);
       return;
     }
+    if (this.verified && message.type === 'system' && message.subtype === 'commands_changed') this.commands = message.commands;
+    if (this.verified && message.type === 'system' && message.subtype === 'compact_boundary') this.compacted = true;
     if (message.type === 'control_request') { this.controlRequest(message).catch(error => this.finish?.(error)); return; }
     if (message.type === 'control_cancel_request') { this.approvals.get(message.request_id)?.abort(); return; }
     if (message.type === 'control_response') {
@@ -235,6 +240,7 @@ class ClaudeApiBackend {
     this.finish?.(error);
   }
   disconnect() {
+    this.commands = undefined;
     const child = this.child;
     if (!child) return;
     this.fail(child, new Error(t('Conexión con Claude cerrada.')));

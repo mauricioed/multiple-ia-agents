@@ -363,7 +363,12 @@ function showVaultForm(action) {
 vaultDialog.addEventListener('cancel', event => {
   if (vaultDialog.hasAttribute('aria-busy')) event.preventDefault();
 });
-left.append(permission, formatToggle, vault);
+const slashCommands = button('/', t('Comandos del chat'), async () => {
+  slashCommands.disabled = true;
+  try { await rpc('chatCommand'); }
+  finally { slashCommands.disabled = false; }
+}, 'format-toggle');
+left.append(permission, slashCommands, formatToggle, vault);
 const right = el('div', undefined, 'toolbar-right');
 const model = el('select'); model.setAttribute('aria-label', t('Modelo')); model.title = t('Seleccionar modelo disponible');
 model.append(option(t('Modelo predeterminado'), ''));
@@ -511,12 +516,15 @@ async function submit() {
   const chosen = attachments;
   const clipboard = pastedImages;
   input.replaceChildren(); attachments = []; pastedImages = []; renderAttachments(); remember(); input.focus();
-  try { await rpc('send', { text, attachments: chosen, pastedImages: clipboard.map(({ mime, data }) => ({ mime, data })), formatted }); }
-  catch (err) {
+  const restoreDraft = () => {
     if (!input.hasChildNodes() && !attachments.length && !pastedImages.length && !readingClipboard) {
       input.append(composerFragment(draftHtml)); attachments = chosen; pastedImages = clipboard; renderAttachments(); remember();
     }
-    error(err);
+  };
+  try { if (await rpc('send', { text, attachments: chosen, pastedImages: clipboard.map(({ mime, data }) => ({ mime, data })), formatted }) === false) restoreDraft(); }
+  catch (err) {
+    restoreDraft();
+    if (err) error(err);
   }
 
 }
@@ -575,6 +583,7 @@ function render() {
     for (const entry of state.messages) {
       if (entry.role === 'activity') {
         const detail = el('details', undefined, 'activity');
+        if (entry.control) detail.open = true;
         const summary = el('summary');
         summary.append(chatIcon('terminal'), el('span', entry.text.split('\n')[0].slice(0, 130)));
         detail.setAttribute('aria-busy', String(entry.status === 'inProgress'));

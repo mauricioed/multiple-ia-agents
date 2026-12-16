@@ -8,11 +8,13 @@ const os = require('node:os');
 const { fileURLToPath } = require('node:url');
 const { randomUUID, randomBytes } = require('node:crypto');
 const MarkdownIt = require('markdown-it');
+const agentCommands = require('./agent-commands');
+const { chatCommands, commandPrompt } = require('./chat-commands');
 const { TerminalSessions } = require('./terminal-sessions');
 const core = require('./core');
 const { backend } = require('./backends');
 const { ClaudeApiBackend, ClaudeApiKey } = require('./claude-api');
-const { openOfficialClaude: openNativeClaude, unavailable: officialClaudeFolderUnavailable, watchOfficialClaudeRestores } = require('./official-claude-cwd');
+const { openOfficialClaude: openNativeClaude, watchOfficialClaudeRestores } = require('./official-claude-cwd');
 const claudeCli = require('./claude-cli');
 const { permissionMode } = require('./permissions');
 const MAX_CONTEXT = 128 * 1024;
@@ -135,8 +137,13 @@ class ChatSessions extends TerminalSessions {
       const openedAt = session.officialOpenedAt;
       delete session.backendId;
       session.officialOpenedAt = Date.now();
-      try { return await this.launchOfficialClaude(session); }
-      catch (error) {
+      try {
+        const opened = await this.launchOfficialClaude(session);
+        if (opened) return true;
+        if (sessionId) session.backendId = sessionId;
+        session.officialOpenedAt = openedAt;
+        return false;
+      } catch (error) {
         if (!this.officialTabs.has(session.id)) {
           if (sessionId) session.backendId = sessionId;
           session.officialOpenedAt = openedAt;
@@ -239,6 +246,18 @@ class ChatSessions extends TerminalSessions {
     return this.officialTabs.has(session.id);
   }
 
+  async offerOfficialClaudeFolder(root) {
+    const open = t('Abrir carpeta en otra ventana');
+    const choice = await vscode.window.showWarningMessage(
+      t('Para usar Claude Code en {0}, abre esa carpeta en otra ventana y selecciona Claude Code all\u00ed.', root),
+      { modal: true }, open
+    );
+    if (choice === open) {
+      await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(root), { forceNewWindow: true });
+    }
+    return false;
+  }
+
   async launchOfficialClaude(session, sessionId) {
     const extension = this.requireOfficialClaude();
     const root = await fs.realpath(session.root);
@@ -257,9 +276,14 @@ class ChatSessions extends TerminalSessions {
     const command = ['claude-vscode.primaryEditor.open', 'claude-vscode.editor.open'].find(id => commands.includes(id));
     if (!command) throw new Error(t('Actualiza la extensión oficial de Claude y recarga VS Code.'));
     const open = () => sessionId ? vscode.commands.executeCommand(command, sessionId) : vscode.commands.executeCommand(command);
-    const { redirected, existingPanel, capturedPanel } = await openNativeClaude(extension, {
+    const result = await openNativeClaude(extension, {
       defaultFolder, folder: root, sessionId, observePanel: panel => this.trackOfficialConversation(session, panel)
-    }, open);
+    }, open).catch(error => {
+      if (error.code === 'CLAUDE_FOLDER_UNAVAILABLE') return undefined;
+      throw error;
+    });
+    if (!result) return this.offerOfficialClaudeFolder(root);
+    const { redirected, existingPanel, capturedPanel } = result;
     if (existingPanel && defaultFolder) {
       throw new Error(t('Claude Code ya tiene abierta esta conversación. Cierra esa pestaña y vuelve a seleccionarla en AI Agents para usar la carpeta guardada.'));
     }
@@ -276,7 +300,7 @@ class ChatSessions extends TerminalSessions {
     if (!tab) throw new Error(t('No se pudo identificar la pestaña nueva de Claude Code.'));
     if (!redirected) {
       await groups.close(tab);
-      throw officialClaudeFolderUnavailable();
+      return this.offerOfficialClaudeFolder(root);
     }
 
     if (existingPanel && !capturedPanel) this.trackOfficialConversation(session, existingPanel);
@@ -540,8 +564,53 @@ class ChatSessions extends TerminalSessions {
     const reply = (result, error) => panel.webview.postMessage({ type: 'reply', requestId: message.requestId, result, error });
     try {
       if (message.action === 'ready') { this.pushChat(session); return; }
+      const supportsClear = session.provider === 'claude' && session.access === 'apiKey';
+      let commandSelected = false;
+      const picker = message.action === 'chatCommand';
+      const slash = message.action === 'send' && typeof message.text === 'string' && message.text.trimStart().startsWith('/');
+      if (picker || slash) {
+        const workspace = picker || session.provider !== 'codex' ? await chatCommands(session.root, supportsClear) : [];
+        const backend = this.backends.get(session.id);
+        if (this.panels.get(session.id) !== panel) return;
+        const entries = agentCommands.catalog(session, backend, workspace);
+        let action;
+        if (picker) {
+          const options = entries.map(item => ({ label: '/' + item.name, description: item.detail, agentCommand: item }));
+          for (const item of workspace) options.push({ label: '/' + item.name, description: item.detail, definition: item.definition });
+          const selected = await vscode.window.showQuickPick(options, {
+            title: t('Comandos del chat'), matchOnDescription: true,
+            placeHolder: session.provider === 'claude' && !backend?.commands
+              ? t('Claude anuncia sus comandos al iniciar la conversación.') : undefined
+          });
+          if (!selected || this.panels.get(session.id) !== panel) { reply(false); return; }
+          action = selected.agentCommand;
+          commandSelected = selected.definition || true;
+          message = { action: 'send', text: selected.label, requestId: message.requestId };
+        } else action = agentCommands.resolveCommand(entries, message.text);
+        if (action) {
+          if (message.attachments?.length || message.pastedImages?.length) throw new Error(t('Retira los adjuntos antes de usar este comando.'));
+          if (action.kind === 'model' || action.kind === 'permissions') {
+            if (this.messageQueues.has(session.id)) throw new Error(t('Espera a que termine la respuesta para cambiar de modelo.'));
+            const initial = [session.model, session.permission, session.provider];
+            const change = await agentCommands.adjust(vscode.window, this.getBackend(session), session, action);
+            if (!change || this.panels.get(session.id) !== panel) { reply(false); return; }
+            if (this.messageQueues.has(session.id) || initial[0] !== session.model || initial[1] !== session.permission ||
+                initial[2] !== session.provider || session.closed) throw new Error(t('El comando ya no está disponible.'));
+            message = { ...change, requestId: message.requestId, fromCommand: true };
+          } else {
+            if (action.required && !action.args) {
+              const args = await vscode.window.showInputBox({ prompt: action.detail, ignoreFocusOut: true });
+              if (!args?.trim() || this.panels.get(session.id) !== panel) { reply(false); return; }
+              action = { ...action, args: args.trim() };
+            }
+            if (action.args && !['claude', 'compact'].includes(action.kind)) throw new Error(t('Este comando no admite argumentos.'));
+            if (action.args && session.provider === 'codex') throw new Error(t('Este comando no admite argumentos.'));
+            commandSelected = { ...action, panel, backend, provider: session.provider, root: session.root };
+          }
+        }
+      }
       if (message.action === 'send') {
-        if (session.provider === 'claude' && session.access === 'apiKey' && typeof message.text === 'string' && message.text.trim() === '/clear') {
+        if (supportsClear && typeof message.text === 'string' && message.text.trim() === '/clear') {
           if (this.running.has(session.id) || this.messageQueues.has(session.id)) {
             throw new Error(t('Espera a que terminen las respuestas en cola antes de usar /clear.'));
           }
@@ -560,7 +629,12 @@ class ChatSessions extends TerminalSessions {
           await this.closeSession(session.id);
           return;
         }
-        await this.submitMessage(session, message); reply(true); return;
+        if (picker && typeof commandSelected === 'object') {
+          const pending = this.submitMessage(session, message, commandSelected);
+          pending.catch(() => this.pushChat(session, t('El comando no se pudo completar.')));
+          reply(true); return;
+        }
+        await this.submitMessage(session, message, commandSelected); reply(true); return;
       }
       if (message.action === 'closedChatHistory') { reply(await this.closedChatItems(session.root)); return; }
       if (message.action === 'reopenChat') {
@@ -629,7 +703,7 @@ class ChatSessions extends TerminalSessions {
           session.model = message.value;
           if (session.provider === 'claude') delete session.resolvedClaudeModel;
         }
-        await this.persist(); reply(true); return;
+        await this.persist(); this.pushChat(session); reply(true); return;
       }
       if (message.action === 'permission') {
         const run = this.running.get(session.id);
@@ -647,7 +721,7 @@ class ChatSessions extends TerminalSessions {
             });
           } else if (!run) this.resetPermissionConnection(session.id);
         }
-        await this.context.globalState.update(`chatPermission.${session.provider}`, message.value);
+        if (!message.fromCommand) await this.context.globalState.update(`chatPermission.${session.provider}`, message.value);
         await this.persist(); this.pushChat(session); reply(true); return;
       }
       if (message.action === 'agent') {
@@ -798,7 +872,7 @@ class ChatSessions extends TerminalSessions {
     }
     return { text: chunks.join('\n\n'), images };
   }
-  async submitMessage(session, { text, attachments, pastedImages, formatted }) {
+  async submitMessage(session, { text, attachments, pastedImages, formatted }, commandSelected = false) {
     if (session.closed) throw new Error(t('Reabre el chat antes de enviar.'));
     let queue = this.messageQueues.get(session.id);
     const processing = !!queue;
@@ -808,7 +882,7 @@ class ChatSessions extends TerminalSessions {
     }
     if (queue.length >= 10) throw new Error(t('Hay 10 mensajes en cola. Espera a que se envíen.'));
     return new Promise((resolve, reject) => {
-      queue.push({ text, attachments, pastedImages, formatted, resolve, reject });
+      queue.push({ text, attachments, pastedImages, formatted, commandSelected, resolve, reject });
       if (processing) this.pushChat(session);
       else void this.processMessages(session, queue);
     });
@@ -816,8 +890,8 @@ class ChatSessions extends TerminalSessions {
 
   async processMessages(session, queue) {
     while (queue.length) {
-      const { text, attachments, pastedImages, formatted, resolve, reject } = queue.shift();
-      try { await this.send(session, text, attachments, pastedImages, formatted); resolve(true); }
+      const { text, attachments, pastedImages, formatted, commandSelected, resolve, reject } = queue.shift();
+      try { await this.send(session, text, attachments, pastedImages, formatted, commandSelected); resolve(true); }
       catch (error) { reject(error); }
     }
     this.messageQueues.delete(session.id);
@@ -831,7 +905,7 @@ class ChatSessions extends TerminalSessions {
     for (const message of queue.splice(0)) message.reject(error);
   }
 
-  async send(session, text, attachments = [], pastedImages = [], formatted) {
+  async send(session, text, attachments = [], pastedImages = [], formatted, commandSelected = false) {
     if (session.closed) throw new Error(t('Reabre el chat antes de enviar.'));
     if (this.running.has(session.id)) throw new Error(t('Ya hay una respuesta en curso en este chat.'));
     if (typeof text !== 'string' || text.length > 100000) throw new Error(t('Escribe un mensaje de hasta 100.000 caracteres.'));
@@ -842,11 +916,41 @@ class ChatSessions extends TerminalSessions {
     this.running.set(session.id, run);
     let permission = session.permission;
     try {
+      if (commandSelected && typeof commandSelected === 'object') {
+        const action = commandSelected;
+        const workspace = session.provider !== 'codex' ? await chatCommands(session.root, false) : [];
+        const backend = this.backends.get(session.id);
+        const entries = agentCommands.catalog(session, backend, workspace);
+        if (this.panels.get(session.id) !== action.panel || session.provider !== action.provider ||
+            session.root !== action.root || (action.backend && backend !== action.backend) ||
+            !entries.some(x => x.name === action.name && x.kind === action.kind)) {
+          throw new Error(t('El comando ya no está disponible.'));
+        }
+        if (session.provider === 'claude' && ['claude', 'compact'].includes(action.kind) && !vscode.workspace.isTrusted) throw new Error(t('El comando ya no está disponible.'));
+        if (run.controller.signal.aborted) return;
+        this.pushChat(session, '/' + action.name);
+        try {
+          const result = await agentCommands.execute(session, this.getBackend(session), action, entries);
+          if (run.controller.signal.aborted) messages.push({ id: randomUUID(), role: 'activity', text: t('Respuesta detenida.'), created: Date.now() });
+          if (!run.controller.signal.aborted) messages.push({ id: randomUUID(), role: 'activity', control: true, text: '/' + action.name + ' · ' + result, created: Date.now() });
+        } catch (error) {
+          const reason = run.controller.signal.aborted ? t('Respuesta detenida.') :
+            !session.backendId && action.kind === 'compact' ? t('Primero inicia una conversación.') :
+            action.kind === 'compact' ? t('El agente no confirmó el resumen.') : t('El comando no se pudo completar.');
+          messages.push({ id: randomUUID(), role: 'error', text: '/' + action.name + ' · ' + reason, created: Date.now() });
+        }
+        session.updated = Date.now();
+        return;
+      }
       const { text: context, images } = await this.collectContext(session, attachments, pastedImages);
       if (!text.trim() && !context && !images.length) throw new Error(t('Escribe un mensaje.'));
       if (run.controller.signal.aborted) return;
       const displayText = text.trim() || t('Revisa los archivos adjuntos.');
-      const prompt = `${displayText}${context ? `\n\n<user_supplied_context>\n${context}\n</user_supplied_context>` : ''}`;
+      const expanded = text.trimStart().startsWith('/') && vscode.workspace.isTrusted
+        ? await commandPrompt(session.root, text, commandSelected)
+        : undefined;
+      if (run.controller.signal.aborted) return;
+      const prompt = `${expanded ?? displayText}${context ? `\n\n<user_supplied_context>\n${context}\n</user_supplied_context>` : ''}`;
       submitted = { id: randomUUID(), role: 'user', text: displayText, contextText: prompt, attachments,
         ...(typeof formatted === 'string' && formatted.length <= 250000 ? { formatted } : {}),
         ...(pastedImages.length ? { pastedImageCount: pastedImages.length } : {}),

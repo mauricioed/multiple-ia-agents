@@ -21,8 +21,8 @@ class CodexBackend {
     const invocation = await cli.resolveCli('codex', this.config);
     if (this.disposed) throw new Error(t('Conexión Codex cerrada.'));
     const rpc = this.rpc = new RpcProcess(invocation, this.session.root);
-    rpc.on('message', message => this.message(message));
-    rpc.on('disconnect', error => { this.loaded = false; this.finish?.(error); });
+    rpc.on('message', message => { if (this.rpc === rpc) this.message(message); });
+    rpc.on('disconnect', error => { if (this.rpc !== rpc) return; this.loaded = false; this.finish?.(error); });
     try {
       await rpc.request('initialize', { clientInfo: { name: 'multiple_ia_agents', title: 'Multiple IA Agents', version: '0.1.0' } });
       rpc.write({ method: 'initialized', params: {} });
@@ -32,6 +32,42 @@ class CodexBackend {
     await this.connect();
     const result = await this.rpc.request('model/list', {});
     return (result.data || []).map(model => ({ label: model.displayName || model.model, value: model.model, isDefault: model.isDefault === true }));
+  }
+  async status() {
+    await this.connect();
+    const { thread } = await this.rpc.request('thread/read', { threadId: this.session.backendId, includeTurns: false });
+    return [thread?.status?.type, Number.isFinite(this.tokens) ? this.tokens + ' tokens' : ''].filter(Boolean).join(' · ');
+  }
+  async compact() {
+    this.cancelled = false;
+    await this.connect();
+    const threadId = this.session.backendId;
+    if (!this.loaded) {
+      const permissions = codexPermissions(this.session.permission, this.session.root);
+      const result = await this.rpc.request('thread/resume', { threadId, cwd: this.session.root, ...permissions.thread });
+      if (result.thread.id !== threadId) throw new Error(t('El comando ya no está disponible.'));
+      this.loaded = true;
+    }
+    if (this.cancelled) throw new Error(t('Respuesta detenida.'));
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        finish(new Error(t('El agente no confirmó el resumen.')));
+        this.rpc.dispose();
+      }, 180000);
+      const finish = error => {
+        if (this.finish !== finish) return;
+        clearTimeout(timer);
+        this.finish = this.compacting = this.turnId = undefined;
+        error ? reject(error) : resolve();
+      };
+      this.finish = finish;
+      this.compacting = true;
+      this.compactionConfirmed = false;
+      this.rpc.request('thread/compact/start', { threadId }).catch(error => {
+        if (/method not found|unknown method|-32601/i.test(error.message)) this.compactUnsupported = true;
+        finish(error);
+      });
+    });
   }
   async run(text, _history, images = []) {
     this.cancelled = false;
@@ -75,6 +111,20 @@ class CodexBackend {
     if (message.id !== undefined) {
       if (p.turnId && p.turnId !== this.turnId) { this.rpc.write({ id: message.id, error: { code: -32600, message: t('La solicitud pertenece a un turno que ya no está activo.') } }); return; }
       this.requestApproval(message).catch(error => this.finish?.(error)); return;
+    }
+    if (message.method === 'thread/tokenUsage/updated') this.tokens = p.tokenUsage?.last?.totalTokens;
+    if (this.compacting) {
+      if (message.method === 'turn/started' && !this.turnId) {
+        this.turnId = p.turn.id;
+        if (this.cancelled) this.stop().catch(error => this.finish?.(error));
+      }
+      if (message.method === 'item/completed' && p.item?.type === 'contextCompaction' && p.turnId === this.turnId) {
+        this.compactionConfirmed = true;
+      }
+      if (message.method === 'turn/completed' && this.turnId && p.turn.id === this.turnId) {
+        this.finish(this.compactionConfirmed && p.turn.status === 'completed' ? undefined : new Error(t('El agente no confirmó el resumen.')));
+      }
+      return;
     }
     if (message.method === 'serverRequest/resolved') { this.approvalSignals.get(p.requestId)?.abort(); this.approvalSignals.delete(p.requestId); }
     if (message.method === 'turn/started') this.turnId = p.turn.id;

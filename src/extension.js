@@ -74,6 +74,9 @@ function activate(context) {
   manager.vault = new GitHubVault(context);
   const { Sidebar } = require('./sidebar');
   manager.sidebar = new Sidebar(manager, context.extensionUri);
+  context.subscriptions.push(vscode.workspace.registerTextDocumentContentProvider('multiple-ia-empty', {
+    provideTextDocumentContent: () => ''
+  }));
   const sidebarRegistration = vscode.window.registerWebviewViewProvider('multipleIAAgents.explorer', manager.sidebar);
   const run = action => async (...args) => {
     if (manager.busy) return;

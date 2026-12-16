@@ -3,6 +3,8 @@
 let chatGradientSequence = 0;
 function chatIcon(name) {
   const paths = {
+    gitTarget: 'M14 8a6 6 0 1 1-12 0 6 6 0 1 1 12 0M10 8a2 2 0 1 1-4 0 2 2 0 1 1 4 0',
+    gitSpark: 'M6 3l1.5 4.5L12 9l-4.5 1.5L6 15l-1.5-4.5L0 9l4.5-1.5ZM12 1v5M9.5 3.5h5',
     gitBranch: 'M4 5v6M4 10c0-4 8 0 8-5M6 3a2 2 0 1 1-4 0 2 2 0 1 1 4 0M14 3a2 2 0 1 1-4 0 2 2 0 1 1 4 0M6 13a2 2 0 1 1-4 0 2 2 0 1 1 4 0',
     gitPush: 'M8 11V2m-3 3 3-3 3 3M2 10v4h12v-4',
     gitMinus: 'M2 8h12',

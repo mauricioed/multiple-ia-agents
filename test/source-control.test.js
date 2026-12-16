@@ -130,3 +130,47 @@ test('external projects are explicit, unique and scoped to each chat', async t =
   assert.equal(f.panel.current,undefined);
   assert.deepEqual(f.calls,[]);
 });
+
+test('a mixed selection keeps valid projects, reports skipped folders and preserves previous projects',async t=>{
+  const f=await fixture(t);
+  const external=f.vscode.Uri.file(path.resolve(__dirname,'..','src'));
+  const invalid=f.vscode.Uri.file(path.resolve(__dirname,'..','invalid'));
+  f.git.getRepositoryRoot=async uri=>uri.fsPath===invalid.fsPath ? null : uri;
+  f.git.repositories.push({...f.repo,rootUri:external});
+  const warnings=[];
+  f.vscode.window.showWarningMessage=async text=>warnings.push(text);
+  f.vscode.window.showOpenDialog=async options=>{
+    assert.equal(options.canSelectMany,true);
+    return [invalid,external];
+  };
+  await f.act('open');
+  assert.equal((await f.load()).projects.length,2);
+  assert.ok(warnings[0].includes(invalid.fsPath));
+  f.vscode.window.showOpenDialog=async()=>[invalid];
+  await assert.rejects(f.act('open'));
+  assert.equal((await f.load()).projects.length,2);
+});
+
+test('row tokens bind checkout and staged actions to their own project',async t=>{
+  const f=await fixture(t);
+  const external=f.vscode.Uri.file(path.resolve(__dirname,'..','src'));
+  const other={...f.repo,rootUri:external,state:{...f.state,HEAD:{name:'dev'}}};
+  f.git.repositories.push(other);
+  f.git.getRepositoryRoot=async uri=>uri;
+  f.vscode.window.showOpenDialog=async()=>[external];
+  await f.act('open');
+  const [a,b]=(await f.load()).projects;
+  assert.notEqual(a.token,b.token);
+  await assert.rejects(f.act('stage',{token:a.token,project:b.id}));
+  await f.act('stage',{token:b.token,project:b.id});
+  assert.deepEqual(f.calls,[[path.join(__dirname,'demo.txt')]]);
+  f.repo.getRefs=async()=>[{type:0,name:'main'},{type:0,name:'next'},{type:1,name:'origin/next'}];
+  f.vscode.window.showQuickPick=async options=>{ assert.deepEqual(options,[{label:'next'}]);return options[0]; };
+  f.repo.checkout=async branch=>f.calls.push(branch);
+  await f.act('checkout',{token:b.token,project:b.id});
+  assert.equal(f.calls[1],'next');
+  const pinned=await f.panel.handle({op:'load',chatId:'one',pinned:b.id});
+  assert.equal(pinned.graphId,b.id);
+  assert.equal(pinned.id,a.id);
+  await assert.rejects(f.act('stage',{token:b.token,project:b.id}));
+});

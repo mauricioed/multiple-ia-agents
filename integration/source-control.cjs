@@ -25,6 +25,12 @@ exports.run = async () => {
   const load = () => panel.handle({op:'load', chatId:chat.id, refresh:true});
   assert.deepEqual((await load()).projects, []);
   await panel.handle({op:'open', chatId:chat.id});
+  localApi.window.showOpenDialog = async () => [vscode.Uri.file(path.join(root,'..','external'))];
+  await panel.handle({op:'open', chatId:chat.id});
+  const external = await load();
+  assert.equal(external.projects.length, 2);
+  assert.equal(external.name, 'external', external.notice);
+  await panel.handle({op:'select', chatId:chat.id, project:external.projects[1].id});
   let state = await load();
   const action = (op, id, message) => panel.handle({op, id, message, token: state.token, chatId:chat.id});
   try {
@@ -48,10 +54,23 @@ exports.run = async () => {
     assert.equal(await action('sync'), true);
     state = await load();
     assert.equal(state.ahead, 0);
+    localApi.window.showQuickPick = async items => items.find(x => x.label === 'feature');
+    assert.equal(await action('checkout'), true);
+    state = await load();
+    assert.equal(state.branch, 'feature');
+    localApi.window.showQuickPick = async items => items.find(x => x.label === 'main');
+    assert.equal(await action('checkout'), true);
+    state = await load();
+    assert.equal(state.branch, 'main');
     await action('stage', state.rows[0].id);
     fs.writeFileSync(path.join(root,'notes.md'),'pending');
     await load();
     await vscode.commands.executeCommand('multipleIAAgents.show');
+    // Drive the real Add Repository button with a controlled native picker response.
+    await panel.handle({op:'close', chatId:chat.id, project:external.projects[0].id});
+    for(let i=0;i<100 && !manager.sidebar.git;i++) await new Promise(resolve=>setTimeout(resolve,100));
+    manager.sidebar.git.vscode = localApi;
+    manager.sidebar.view.webview.postMessage({type:'gitChanged'});
     manager.sidebar.publish();
     fs.writeFileSync(path.join(root,'..','ready'),'OK');
     for(let i=0;i<400 && !fs.existsSync(path.join(root,'..','done'));i++) await new Promise(resolve=>setTimeout(resolve,150));

@@ -346,9 +346,10 @@ async function workspaceChanges(root, lastCommit = false) {
       if (files.length >= 50 || bytesLeft <= 0 || !['A', 'D', 'M'].includes(status)) throw new Error();
       const parts = reviewPath(relative, false);
       const oldText = status === 'A' ? '' : blobText(await git(root, ['show', parent + ':./' + relative], MAX_FILE_BYTES));
+      const local = !lastCommit && status !== 'D' ? await sourceFile(root, parts) : undefined;
       const newText = status === 'D' ? '' : lastCommit
         ? blobText(await git(root, ['show', head + ':./' + relative], MAX_FILE_BYTES))
-        : (await sourceFile(root, parts)).text;
+        : local.text;
       const size = Buffer.byteLength(oldText) + Buffer.byteLength(newText);
       if (size > bytesLeft) throw new Error();
       let changes;
@@ -364,7 +365,7 @@ async function workspaceChanges(root, lastCommit = false) {
         changes = [{ oldLine: 1, newLine: 1, beforeCount: lines(oldText).length, afterCount: lines(newText).length }];
       }
       bytesLeft -= size;
-      files.push({ path: relative, parts, oldText, newText, changes, action: { A: 'create', M: 'modify', D: 'delete' }[status] });
+      files.push({ path: relative, parts, oldText, newText, changes, hash:local?.hash, head, action: { A: 'create', M: 'modify', D: 'delete' }[status] });
     } catch {
       omitted++;
     }
@@ -564,6 +565,8 @@ function hasChanges(file) {
 
 function reviewHtml(review, nonce) {
   const proposal = !review.mode || review.mode === 'proposal';
+  const analysis = review.analysis;
+  const localEdit = analysis && review.mode === 'workspace';
   const editable = proposal && review.canApply;
   const frameStyle =
     'body{margin:0;color:var(--vscode-editor-foreground);background:var(--vscode-editor-background);font:var(--vscode-font-size) var(--vscode-font-family)}' +
@@ -596,11 +599,11 @@ function reviewHtml(review, nonce) {
     const previousLabel = !proposal && review.mode === 'commit' ? 'Código del commit anterior' :
       (review.mode === 'workspace' ? 'Código en HEAD' : 'Código original');
     const currentLabel = proposal ? 'Código generado' : (review.mode === 'commit' ? 'Código del último commit' : 'Código actual');
-    const edit = editable && file.action !== 'delete';
-    const controls = edit ? '<button data-edit>' + escape(t('Editar propuesta')) + '</button>' +
-      '<button data-save hidden>' + escape(t('Guardar en la vista previa')) + '</button>' +
+    const edit = (editable || localEdit) && file.action !== 'delete';
+    const controls = edit ? '<button data-edit>' + escape(t(localEdit ? 'Editar archivo' : 'Editar propuesta')) + '</button>' +
+      '<button data-save hidden>' + escape(t(localEdit ? 'Guardar archivo' : 'Guardar en la vista previa')) + '</button>' +
       '<button data-cancel hidden>' + escape(t('Cancelar')) + '</button>' : '';
-    const textarea = edit ? '<textarea hidden aria-label="' + escape(t('Editar propuesta')) +
+    const textarea = edit ? '<textarea hidden aria-label="' + escape(t(localEdit ? 'Editar archivo' : 'Editar propuesta')) +
       '" spellcheck="false" wrap="off" data-text="' + escape(file.newText) + '"></textarea>' : '';
     return '<details class="file" data-file="' + index + '"' + (index === (review.openIndex ?? 0) ? ' open' : '') + '><summary>' +
       '<strong>' + escape(file.path) + '</strong> <span class="count">+' + added.size + ' / −' + removed.size + '</span>' +
@@ -622,11 +625,11 @@ function reviewHtml(review, nonce) {
     'summary{padding:9px 12px;cursor:pointer;overflow-wrap:anywhere}iframe{display:block;width:100%;height:62vh;border:0}' +
     '.changes{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:7px 12px}.count{margin-left:10px;color:var(--vscode-descriptionForeground)}' +
     '.stale{color:var(--vscode-editorWarning-foreground)}.notes{white-space:pre-wrap;overflow-wrap:anywhere}[hidden]{display:none!important}</style></head><body>' +
-    '<h1>' + escape(t('Análisis del plan')) + '</h1><div class="toolbar"><code>' + escape(review.planPath) + '</code>' +
+    '<h1>' + escape(t(analysis ? 'Análisis de cambios' : 'Análisis del plan')) + '</h1><div class="toolbar"><code>' + escape(review.planPath) + '</code>' +
     (review.mode ? '<button data-action="workspace" aria-pressed="' + (review.mode === 'workspace') + '">' +
       escape(t('Cambios locales')) + '</button><button data-action="commit" aria-pressed="' + (review.mode === 'commit') + '">' +
       escape(t('Último commit')) + '</button>' : '') +
-    '<button data-action="regenerate">' + escape(t(proposal ? 'Regenerar análisis' : 'Generar propuesta del plan')) + '</button>' +
+    (analysis ? '' : '<button data-action="regenerate">' + escape(t(proposal ? 'Regenerar análisis' : 'Generar propuesta del plan')) + '</button>') +
     (review.sourceRoot ? '<button data-action="source">' + escape(t('Elegir carpeta de código')) + '</button>' : '') +
     (editable && review.files.some(hasChanges) ? '<button data-action="apply">' + escape(t('Aplicar cambios de la vista previa')) + '</button>' : '') +
     '</div>' + (review.sourceRoot ? '<p>' + escape(t('Carpeta de código: {0}', review.sourceRoot)) + '</p>' : '') +
@@ -646,7 +649,10 @@ function reviewHtml(review, nonce) {
     'for(const file of files){const frame=file.querySelector("iframe"),select=file.querySelector("select");' +
       'const show=()=>{const doc=frame.contentDocument,old=doc?.querySelector(".removed-code"),next=doc?.querySelector(".added-code");' +
         'if(!old||!next)return;const change=select?.selectedOptions[0];' +
-        'jump(old,change?.dataset.old||old.dataset.start);jump(next,change?.dataset.new||next.dataset.start);};' +
+        'jump(old,change?.dataset.old||old.dataset.start);jump(next,change?.dataset.new||next.dataset.start);' +
+        'const area=doc.querySelector("textarea");if(area&&!area.hidden){const line=Number(change?.dataset.new||1);' +
+        'const pos=area.value.split(String.fromCharCode(10)).slice(0,line-1).reduce((n,s)=>n+s.length+1,0);' +
+        'area.setSelectionRange(pos,pos);area.scrollTop=Math.max(0,line-3)*parseFloat(getComputedStyle(area).lineHeight);}};' +
       'frame.addEventListener("load",()=>{theme(frame);requestAnimationFrame(show);});' +
       'const open=()=>{if(file.open&&!frame.hasAttribute("srcdoc"))frame.srcdoc="<!doctype html>"+file.querySelector("template").innerHTML;};' +
       'open();file.addEventListener("toggle",()=>{open();if(editing===file&&!file.open)file.open=true;});select?.addEventListener("change",show);' +
@@ -654,7 +660,7 @@ function reviewHtml(review, nonce) {
       'if(!edit)continue;' +
       'const toggle=value=>{const doc=frame.contentDocument,area=doc?.querySelector("textarea"),code=doc?.querySelector(".added-code");' +
         'if(!area||!code)return;editing=value?file:undefined;area.hidden=!value;code.hidden=value;edit.hidden=value;save.hidden=cancel.hidden=!value;sync();' +
-        'if(value){area.value=area.dataset.text;area.focus();}else edit.focus();};' +
+        'if(value){area.value=area.dataset.text;area.focus();show();}else edit.focus();};' +
       'edit.onclick=()=>toggle(true);cancel.onclick=()=>toggle(false);' +
       'save.onclick=()=>{const area=frame.contentDocument.querySelector("textarea");busy=true;sync();' +
         'api.postMessage({action:"editProposal",index:Number(file.dataset.file),text:area.value});};}' +
@@ -667,8 +673,38 @@ function reviewHtml(review, nonce) {
     '</script></body></html>';
 }
 
-function showPlanReview(root, review, regenerate, panel, apply, loadWorkspace, selectSource) {
-  panel ||= vscode.window.createWebviewPanel('aiChatWorkspacesChat.specKitReview', t('Análisis del plan'),
+function showChangesAnalysis(root, isCurrent, onSaved, panel) {
+  const ensureCurrent = () => {
+    if (!isCurrent()) throw new Error(t('El repositorio cambió. Actualiza el panel.'));
+  };
+  const load = async lastCommit => {
+    ensureCurrent();
+    const result = await workspaceChanges(root, lastCommit);
+    ensureCurrent();
+    return result;
+  };
+  const save = async (file, text, isOpen) => {
+    ensureCurrent();
+    if (!file.hash || file.head !== await readRevision(root, 'HEAD')) {
+      throw new Error(t('La comparación ha cambiado. Actualízala antes de guardar.'));
+    }
+    const original = await checkedOriginal(root, file);
+    const raw = original.content.toString('utf8');
+    const bom = raw.startsWith('\uFEFF') ? '\uFEFF' : '';
+    const newText = bom + (raw.includes('\r\n') ? text.replaceAll('\n','\r\n') : text);
+    if (Buffer.byteLength(newText) > MAX_FILE_BYTES) throw new Error(t('La propuesta editada debe ser texto de hasta 256 KiB.'));
+    if (raw !== newText) {
+      await applyPreview(root, [{ ...file, action:'modify', newText }], () => isOpen() && isCurrent());
+      await onSaved();
+    }
+  };
+  return showPlanReview(root, { planPath:root, analysis:true }, undefined, panel, undefined, load, undefined, save);
+}
+
+function showPlanReview(root, review, regenerate, panel, apply, loadWorkspace, selectSource, saveFile) {
+  const analysis = !!saveFile;
+  panel ||= vscode.window.createWebviewPanel(analysis ? 'aiChatWorkspacesChat.changesAnalysis' : 'aiChatWorkspacesChat.specKitReview',
+    t(analysis ? 'Análisis de cambios' : 'Análisis del plan'),
     vscode.ViewColumn.Active, { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] });
   const nonce = randomBytes(18).toString('base64');
   const disposables = [];
@@ -688,7 +724,7 @@ function showPlanReview(root, review, regenerate, panel, apply, loadWorkspace, s
   };
   const render = next => {
     if (!active) return;
-    review = { planPath, ...next, sourceRoot: selectSource ? sourceRoot : undefined, canApply: !!apply && !applied };
+    review = { planPath, analysis, ...next, sourceRoot: selectSource ? sourceRoot : undefined, canApply: !!apply && !applied };
     panel.webview.html = reviewHtml(review, nonce);
   };
   const notice = text => { if (active) void panel.webview.postMessage({ type: 'notice', text }); };
@@ -709,12 +745,13 @@ function showPlanReview(root, review, regenerate, panel, apply, loadWorkspace, s
     const proposal = !review.mode || review.mode === 'proposal';
     if (action === 'ready') {
       setBusy(busy);
-      if (proposal) await Promise.all(review.files.map(refresh));
+      if (proposal || (analysis && review.mode === 'workspace')) await Promise.all(review.files.map(refresh));
       return;
     }
     if (busy) return;
     try {
-      if (action === 'editProposal' && apply && proposal && !applied) {
+      const localEdit = analysis && review.mode === 'workspace';
+      if (action === 'editProposal' && (localEdit || (apply && proposal && !applied))) {
         setBusy(true);
         const { index, text } = message;
         const file = Number.isInteger(index) ? review.files[index] : undefined;
@@ -723,6 +760,13 @@ function showPlanReview(root, review, regenerate, panel, apply, loadWorkspace, s
           throw new Error(t('La propuesta editada debe ser texto de hasta 256 KiB.'));
         }
         const newText = text.replace(/\r\n/g, '\n');
+        if (localEdit) {
+          await saveFile(file, newText, () => active);
+          const result = await loadWorkspace(false, sourceRoot);
+          const openIndex = Math.max(0, result.files.findIndex(item => item.path === file.path));
+          render({ ...result, mode:'workspace', openIndex, notice:t('Archivo guardado.') });
+          return;
+        }
         const changes = newText === file.newText ? file.changes : file.oldText === newText ? [] :
           [changedFragment({ before: file.oldText, after: newText }, 1, 1)];
         const files = [...review.files];
@@ -735,7 +779,7 @@ function showPlanReview(root, review, regenerate, panel, apply, loadWorkspace, s
         const appliedNotice = t('Se aplicaron los cambios de la vista previa.');
         if (loadWorkspace) render({ ...review, mode: 'applied', notice: appliedNotice });
         else notice(appliedNotice);
-      } else if (action === 'regenerate') {
+      } else if (action === 'regenerate' && regenerate) {
         setBusy(true);
         notice(t('Generando análisis del plan'));
         const result = await regenerate(sourceRoot);
@@ -772,7 +816,7 @@ function showPlanReview(root, review, regenerate, panel, apply, loadWorkspace, s
     stopWatching();
     watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(sourceRoot), '**/*'));
     sourceSubscriptions = ['onDidChange', 'onDidCreate', 'onDidDelete'].map(subscribe => watcher[subscribe](uri => {
-      if (review.mode && review.mode !== 'proposal') return;
+      if (review.mode && review.mode !== 'proposal' && !(analysis && review.mode === 'workspace')) return;
       const index = review.files.findIndex(file => !path.relative(path.join(sourceRoot, ...file.parts), uri.fsPath));
       if (index >= 0) void refresh(review.files[index], index);
     }));
@@ -790,4 +834,4 @@ function showPlanReview(root, review, regenerate, panel, apply, loadWorkspace, s
   return panel;
 }
 
-module.exports = { generatePlan, showPlanReview, responseData, previewFiles, reviewHtml, applyPreview, workspaceChanges };
+module.exports = { showChangesAnalysis, generatePlan, showPlanReview, responseData, previewFiles, reviewHtml, applyPreview, workspaceChanges };

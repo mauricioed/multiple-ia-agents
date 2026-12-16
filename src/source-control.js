@@ -43,12 +43,13 @@ class SourceControl {
     this.manager = manager;
     this.notify = notify;
     this.epoch = 0;
+    this.contexts = new Map();
   }
   dispose() {
     this.epoch++;
     this.current = undefined;
-    this.watch?.dispose();
-    this.watch = undefined;
+    for (const ctx of this.contexts.values()) ctx.watch.dispose();
+    this.contexts.clear();
     clearTimeout(this.timer);
   }
   active() {
@@ -65,17 +66,21 @@ class SourceControl {
       if (!extension?.enabled) throw new Error(t('Activa Git en VS Code.'));
       const git = extension.getAPI(1);
       const additions = [];
+      const skipped = [];
       for (const uri of picked) {
-        if (uri.scheme !== 'file') throw new Error(t('No se pudo abrir el repositorio.'));
-        const root = await git.getRepositoryRoot(uri);
-        if (!root) throw new Error(t('Selecciona una carpeta de un repositorio Git.'));
-        const folder = await fs.realpath(root.fsPath);
-        if (!additions.some(x => !path.relative(x.folder, folder))) {
-          additions.push(list.find(x => !path.relative(x.folder, folder)) || { id:randomUUID(), folder });
-        }
+        try {
+          const root = uri.scheme === 'file' && await git.getRepositoryRoot(uri);
+          if (!root) { skipped.push(uri.fsPath); continue; }
+          const folder = await fs.realpath(root.fsPath);
+          if (!additions.some(x => !path.relative(x.folder, folder))) {
+            additions.push(list.find(x => !path.relative(x.folder, folder)) || { id:randomUUID(), folder });
+          }
+        } catch { skipped.push(uri.fsPath); }
       }
+      if (!additions.length) throw new Error(t('Selecciona una carpeta de un repositorio Git.'));
       if (this.active() !== chat || !v.workspace.isTrusted) return false;
       projects.set(chat, [...additions, ...list.filter(x => !additions.includes(x))]);
+      if (skipped.length) void v.window.showWarningMessage(t('No se pudo abrir el repositorio.') + '\n' + skipped.join('\n'));
     } else {
       const item = list.find(x => x.id === request.project);
       if (!item) return false;
@@ -85,20 +90,33 @@ class SourceControl {
     this.dispose();
     return true;
   }
-  async load(id, refresh) {
+  async load(id, refresh, pinned) {
     this.dispose();
     const epoch = this.epoch;
     const chat = this.active();
     const v = this.vscode;
     if (!chat || chat.id !== id) return { notice: t('Selecciona un chat.') };
     if (!v.workspace.isTrusted) return { notice: t('Git requiere un espacio de trabajo de confianza.') };
-    const selected = projects.get(chat)?.[0];
-    if (!selected) return { notice:t('Sin repositorios abiertos.') };
+    const list = projects.get(chat) || [];
+    if (!list.length) return { notice:t('Sin repositorios abiertos.') };
     const extension = v.extensions.getExtension('vscode.git');
     if (!extension) return { notice: t('Activa Git en VS Code.') };
     const extensionApi = await extension.activate();
     if (!extensionApi.enabled) return { notice: t('Activa Git en VS Code.') };
     const git = extensionApi.getAPI(1);
+    const graphId = list.find(p => p.id === pinned)?.id || list[0].id;
+    const entries = await Promise.all(list.map(async selected => {
+      let state;
+      try {
+        state = await this.readProject(chat, git, selected, epoch, refresh === true || refresh === selected.id, selected.id === graphId);
+      } catch { state = { notice:t('No se pudo abrir el repositorio.') }; }
+      return { ...state, ...selected, name:path.basename(selected.folder) || selected.folder };
+    }));
+    if (epoch !== this.epoch || chat !== this.active() || !v.workspace.isTrusted) return {};
+    return { ...entries[0], projects:entries, graphId };
+  }
+  async readProject(chat, git, selected, epoch, refresh, withHistory) {
+    const v = this.vscode;
     const root = await git.getRepositoryRoot(v.Uri.file(selected.folder));
     if (!root || path.relative(selected.folder, await fs.realpath(root.fsPath))) return { notice:t('No se pudo abrir el repositorio.') };
     const repo = git.repositories.find(x => path.relative(root.fsPath, x.rootUri.fsPath) === '') || await git.openRepository(root);
@@ -111,7 +129,7 @@ class SourceControl {
     const rows = changes(repo);
     const key = signature(repo, rows);
     let history = [], logError = false;
-    if (head?.commit) {
+    if (withHistory && head?.commit) {
       try {
         const log = await repo.log({ maxEntries: 30 });
         history = log.map(c => ({ hash: c.hash, parents: c.parents, subject: c.message.split(/\r?\n/)[0].slice(0, 250),
@@ -121,10 +139,12 @@ class SourceControl {
     const blocked = await this.isVault(folder);
     if (epoch !== this.epoch || chat !== this.active()) return {};
     const token = randomUUID();
-    this.current = { repo, git, chat, folder, token, key, rows };
-    this.watch = repo.state.onDidChange(() => {
+    const ctx = { repo, git, chat, folder, token, key, rows, project:selected.id };
+    if (projects.get(chat)?.[0] === selected) this.current = ctx;
+    this.contexts.set(token, ctx);
+    ctx.watch = repo.state.onDidChange(() => {
       clearTimeout(this.timer);
-      this.timer = setTimeout(() => { if (!this.busy && this.current?.token === token) this.notify(); }, 200);
+      this.timer = setTimeout(() => { if (!this.busy && this.contexts.has(token)) this.notify(); }, 200);
     });
     if (signature(repo, changes(repo)) !== key) this.notify();
     return { token, root: repo.rootUri.fsPath, name: path.basename(folder), branch: head?.name || head?.commit?.slice(0,8) || 'HEAD',
@@ -139,7 +159,7 @@ class SourceControl {
     return inside(folder, real) || inside(real, folder);
   }
   validate(ctx) {
-    if (!ctx || this.current !== ctx || this.active() !== ctx.chat || !this.vscode.workspace.isTrusted ||
+    if (!ctx || this.contexts.get(ctx.token) !== ctx || this.active() !== ctx.chat || !this.vscode.workspace.isTrusted ||
         ctx.key !== signature(ctx.repo, changes(ctx.repo))) throw new Error(t('El repositorio cambió. Actualiza el panel.'));
   }
   async handle(request) {
@@ -147,10 +167,10 @@ class SourceControl {
     if (request.op === 'load') {
       const chat = this.active();
       let result;
-      try { result = await this.load(request.chatId, request.refresh); }
+      try { result = await this.load(request.chatId, request.refresh, request.pinned); }
       catch { result = { notice: t('No se pudo abrir el repositorio.') }; }
       if (chat && chat.id === request.chatId && chat === this.active() && this.vscode.workspace.isTrusted) {
-        result.projects = (projects.get(chat) || []).map(({id,folder}) => ({id,folder,name:path.basename(folder) || folder}));
+        result.projects ??= (projects.get(chat) || []).map(({id,folder}) => ({id,folder,name:path.basename(folder) || folder}));
       }
       return result;
     }
@@ -161,7 +181,8 @@ class SourceControl {
       try { return await this.choose(chat, request); }
       finally { this.busy = false; }
     }
-    const ctx = this.current;
+    const ctx = this.contexts.get(request.token);
+    if (request.project && ctx?.project !== request.project) throw new Error(t('El repositorio cambió. Actualiza el panel.'));
     this.validate(ctx);
     if (ctx.token !== request.token || ctx.chat.id !== request.chatId) throw new Error(t('El repositorio cambió. Actualiza el panel.'));
     this.busy = true;
@@ -178,10 +199,33 @@ class SourceControl {
     await repo.status();
     this.validate(ctx);
     const head = repo.state.HEAD;
+    if (op === 'analysis') {
+      const project = projects.get(ctx.chat)?.find(item => item.id === ctx.project);
+      const branch = head?.name;
+      const vault = this.manager.vault?.active?.root;
+      const revision = head?.commit;
+      const isCurrent = () => !!project && this.active() === ctx.chat && v.workspace.isTrusted &&
+        projects.get(ctx.chat)?.includes(project) && repo.state.HEAD?.name === branch && repo.state.HEAD?.commit === revision &&
+        this.manager.vault?.active?.root === vault;
+      const { showChangesAnalysis } = require('./spec-kit-plan');
+      showChangesAnalysis(folder, isCurrent, async () => {
+        await repo.status();
+        this.notify();
+      });
+      return true;
+    }
     const remoteSignature = JSON.stringify(repo.state.remotes);
     const conflicts = repo.state.mergeChanges.length > 0;
     try {
-      if (op === 'stage' && row?.group === 'work') await repo.add([row.change.uri.fsPath]);
+      if (op === 'checkout' && !conflicts) {
+        const branches = (await repo.getRefs({})).filter(ref => ref.type === 0 && ref.name && ref.name !== head?.name);
+        const choice = await v.window.showQuickPick(branches.map(ref => ({ label:ref.name })), {
+          title:t('Cambiar de rama') + ' · ' + folder, placeHolder:head?.name
+        });
+        if (!choice || !branches.some(ref => ref.name === choice.label) || await this.isVault(folder)) return false;
+        this.validate(ctx);
+        await repo.checkout(choice.label);
+      } else if (op === 'stage' && row?.group === 'work') await repo.add([row.change.uri.fsPath]);
       else if (op === 'unstage' && row?.group === 'index') {
         const paths = [...new Set([row.change.originalUri.fsPath, row.change.uri.fsPath])];
         await repo.revert(paths);
@@ -199,7 +243,7 @@ class SourceControl {
         if (op !== 'pull') {
           if (await this.isVault(folder)) return false;
           const now = repo.state.HEAD;
-          if (ctx !== this.current || this.active() !== ctx.chat || !v.workspace.isTrusted || repo.state.mergeChanges.length ||
+          if (ctx !== this.contexts.get(ctx.token) || this.active() !== ctx.chat || !v.workspace.isTrusted || repo.state.mergeChanges.length ||
               JSON.stringify(repo.state.remotes) !== remoteSignature || now?.name !== head.name || now.upstream?.remote !== head.upstream.remote || now.upstream?.name !== head.upstream.name) return false;
           await repo.push(head.upstream.remote, head.name + ':' + head.upstream.name);
         }

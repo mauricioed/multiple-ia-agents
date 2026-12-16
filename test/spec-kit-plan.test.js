@@ -409,3 +409,47 @@ test('apply restores already written originals when the review becomes inactive'
   assert.equal(await fs.readFile(target, 'utf8'), 'original\r\n');
   assert.deepEqual(await fs.readdir(root), ['original.txt']);
 });
+
+test('Changes Analysis navigates separate hunks, preserves CRLF and refuses stale saves', async t => {
+  const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'changes-analysis-'));
+  t.after(() => fs.rm(root, { recursive:true, force:true }));
+  const git = (...args) => execFileSync('git', args, { cwd:root, windowsHide:true });
+  git('init','-q');
+  git('config','core.autocrlf','false');
+  const target = path.join(root,'example.js');
+  const before = Array.from({length:80}, (_,i) => 'line ' + i).join('\r\n');
+  await fs.writeFile(target,before);
+  git('add','.');
+  git('-c','user.name=Test','-c','user.email=test@localhost','commit','-qm','Initial');
+  const local = before.replace('line 12','first edit').replace('line 70','second edit');
+  await fs.writeFile(target,local);
+  const review = await workspaceChanges(root);
+  assert.deepEqual(review.files[0].changes.map(h => h.newLine),[13,71]);
+  let receive, close, saved=0, allowed=true;
+  const messages=[];
+  const sub = {dispose(){}};
+  const panel={onDidDispose(fn){close=fn;return sub;},webview:{
+    onDidReceiveMessage(fn){receive=fn;return sub;},postMessage(msg){messages.push(msg);}
+  }};
+  fake.workspace.createFileSystemWatcher=()=>({onDidChange:()=>sub,onDidCreate:()=>sub,onDidDelete:()=>sub,dispose(){}});
+  require('../src/spec-kit-plan').showChangesAnalysis(root,()=>allowed,async()=>saved++,panel);
+  t.after(()=>close());
+  for(let n=0;n<200 && !panel.webview.html.includes('data-edit>');n++) await new Promise(resolve=>setTimeout(resolve,25));
+  assert.match(panel.webview.html,/data-line="80"/);
+  assert.match(panel.webview.html,/data-new="71"/);
+  assert.doesNotMatch(panel.webview.html,/data-action="regenerate"/);
+  const edit={action:'editProposal',index:0,text:local.replace('first edit','saved').replaceAll('\r\n','\n')};
+  allowed=false;
+  await receive(edit);
+  assert.equal(saved,0);
+  allowed=true;
+  await receive(edit);
+  assert.equal(saved,1);
+  assert.equal(await fs.readFile(target,'utf8'),local.replace('first edit','saved'));
+  await fs.writeFile(target,'other changes');
+  await receive(edit);
+  assert.equal(saved,1);
+  assert.equal(await fs.readFile(target,'utf8'),'other changes');
+  assert.ok(messages.some(msg=>msg.type==='notice' && msg.text.includes('example.js')));
+  assert.equal(git('diff','--cached','--name-only').length,0);
+});

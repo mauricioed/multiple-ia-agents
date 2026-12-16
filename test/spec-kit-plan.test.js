@@ -40,7 +40,7 @@ const { generatePlan, previewFiles, reviewHtml, workspaceChanges } = require('..
 Module._load = load;
 
 test('Spec Kit plans use the chat model in a read-only turn and preserve code and an existing plan', async t => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'spec-kit-review-'));
+  const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'spec-kit-review-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const feature = path.join(root, 'specs', '001-review');
   await fs.mkdir(feature, { recursive: true });
@@ -136,7 +136,7 @@ test('Spec Kit plans use the chat model in a read-only turn and preserve code an
 });
 
 test('plan analysis reads the chat folder and can collect more than two batches without Git', async t => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'spec-kit-context-'));
+  const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'spec-kit-context-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   await fs.mkdir(path.join(root, 'feature'));
   await fs.writeFile(path.join(root, 'feature', 'plan.md'), 'Update app.js.');
@@ -168,7 +168,7 @@ test('plan analysis reads the chat folder and can collect more than two batches 
 });
 
 test('workspace review compares complete saved files using the chat folder and the requested Git revision', async t => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'spec-kit-git-'));
+  const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'spec-kit-git-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const git = (...args) => execFileSync('git', args, { cwd: root, windowsHide: true });
   git('init', '-q');
@@ -232,7 +232,7 @@ test('plan review opens immediately and reports a failed generation inside the o
 });
 
 test('a revised proposal applies only on request to the selected code folder', async t => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'spec-kit-split-'));
+  const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'spec-kit-split-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const docs = path.join(root, 'docs');
   const code = path.join(root, 'code');
@@ -305,7 +305,7 @@ test('a revised proposal applies only on request to the selected code folder', a
 });
 
 test('open review marks a changed original and disposes its watcher', async t => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'spec-kit-stale-'));
+  const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'spec-kit-stale-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const target = path.join(root, 'example.js');
   await fs.writeFile(target, 'original\n');
@@ -355,7 +355,7 @@ test('open review marks a changed original and disposes its watcher', async t =>
 
 test('apply writes reviewed bytes, creates nested files and deletes reviewed originals', async t => {
   const { applyPreview } = require('../src/spec-kit-plan');
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'spec-kit-apply-'));
+  const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'spec-kit-apply-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   await fs.writeFile(path.join(root, 'modify.txt'), 'original\r\n');
   await fs.writeFile(path.join(root, 'delete.txt'), 'remove\n');
@@ -374,7 +374,7 @@ test('apply writes reviewed bytes, creates nested files and deletes reviewed ori
 
 test('apply rejects stale or unsaved originals before creating any files', async t => {
   const { applyPreview } = require('../src/spec-kit-plan');
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'spec-kit-conflict-'));
+  const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'spec-kit-conflict-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const target = path.join(root, 'original.txt');
   await fs.writeFile(target, 'original\n');
@@ -397,7 +397,7 @@ test('apply rejects stale or unsaved originals before creating any files', async
 test('apply restores already written originals when the review becomes inactive', async t => {
   const { applyPreview } = require('../src/spec-kit-plan');
   const { readFileSync } = require('node:fs');
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'spec-kit-rollback-'));
+  const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'spec-kit-rollback-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const target = path.join(root, 'original.txt');
   await fs.writeFile(target, 'original\r\n');

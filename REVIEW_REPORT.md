@@ -47,7 +47,7 @@ Codex and Ollama are separately installed external applications. No provider exe
 - The sidebar browser regression verifies initialization, chat rendering, folder expansion, and nested files.
 - The chat browser check verifies the custom Codex UI without usage meters or API-key controls.
 - The VSIX checks confirm complete license hashes and only reviewed runtime packages.
-- `npm audit` reports zero known vulnerabilities across production and development dependencies at this review. Packaging tooling was upgraded to `@vscode/vsce` 4.1.1; its `minimatch` dependency is overridden to the patched 11.0.1 version. The resulting VSIX passes the independent content verifier. This is not a complete application vulnerability audit.
+- `npm audit` reports zero known vulnerabilities across production and development dependencies at this review. Packaging tooling was upgraded to `@vscode/vsce` 4.1.1; its `minimatch` dependency is overridden to the patched 11.0.13 version. The resulting VSIX passes the independent content verifier. This is not a complete application vulnerability audit.
 
 ## Provider agreement limits
 
